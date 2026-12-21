@@ -384,8 +384,17 @@ async fn callback_handler(
     let message_id = message.id();
     let data = query.data.as_deref().unwrap_or_default();
 
-    if let Some(id) = data.strip_prefix("ack:").and_then(|id| id.parse().ok()) {
-        acknowledge(&bot, &store, &query, chat_id, message_id, id).await?;
+    if let Some((origin_chat_id, id)) = parse_acknowledgment(data, chat_id) {
+        acknowledge(
+            &bot,
+            &store,
+            &query,
+            origin_chat_id,
+            chat_id,
+            message_id,
+            id,
+        )
+        .await?;
         return Ok(());
     }
 
@@ -867,7 +876,9 @@ async fn show_active(bot: &Bot, store: &SharedStore, chat_id: ChatId) -> Result<
                     utc_timestamp(reminder.due_at)
                 )
             };
-            let delivery = if reminder.sent_count > 0 {
+            let delivery = if reminder.delivery_failed {
+                "; private delivery failed; target must start the bot".to_string()
+            } else if reminder.sent_count > 0 {
                 format!(
                     "; notified {} time(s), {}",
                     reminder.sent_count,
@@ -1145,9 +1156,15 @@ async fn create_reminder(
             due_at,
             next_notification_at: Some(due_at),
             sent_count: 0,
+            delivery_failed: false,
         });
         db.save().await?;
         (preset, reminder_id)
+    };
+    let delivery_note = if matches!(&recipient, Recipient::User { .. }) {
+        "\nThe target must have started a private chat with the bot to receive this."
+    } else {
+        ""
     };
     let text = format!(
         "Reminder #{} set: {} for {} in {} ({}).",
@@ -1156,7 +1173,7 @@ async fn create_reminder(
         recipient_label(&recipient),
         duration_label(seconds),
         utc_timestamp(due_at)
-    );
+    ) + delivery_note;
     finish_with_text(bot, sessions, key, session, &text).await
 }
 
@@ -1164,13 +1181,31 @@ async fn acknowledge(
     bot: &Bot,
     store: &SharedStore,
     query: &CallbackQuery,
-    chat_id: ChatId,
+    origin_chat_id: ChatId,
+    message_chat_id: ChatId,
     message_id: teloxide::types::MessageId,
     reminder_id: u64,
 ) -> Result<()> {
+    let active_recipient = {
+        let db = store.lock().await;
+        db.chat(origin_chat_id)
+            .reminders
+            .into_iter()
+            .find(|reminder| reminder.id == reminder_id)
+            .map(|reminder| reminder.recipient)
+    };
+    if let Some(Recipient::User { id, .. }) = &active_recipient
+        && *id != query.from.id.0
+    {
+        bot.answer_callback_query(query.id.clone())
+            .text("Only the reminder target can acknowledge this")
+            .await?;
+        return Ok(());
+    }
+
     let was_active = {
         let mut db = store.lock().await;
-        let chat = db.chat_mut(chat_id);
+        let chat = db.chat_mut(origin_chat_id);
         let previous_len = chat.reminders.len();
         chat.reminders.retain(|reminder| reminder.id != reminder_id);
         let removed = previous_len != chat.reminders.len();
@@ -1187,7 +1222,7 @@ async fn acknowledge(
         })
         .await?;
     if was_active {
-        bot.edit_message_reply_markup(chat_id, message_id)
+        bot.edit_message_reply_markup(message_chat_id, message_id)
             .reply_markup(InlineKeyboardMarkup::default())
             .await?;
     }
@@ -1217,11 +1252,18 @@ async fn reminder_scheduler(bot: Bot, store: SharedStore) {
         };
 
         for (chat_id, reminder) in due {
-            let result = bot
-                .send_message(chat_id, reminder_message(&reminder))
-                .parse_mode(ParseMode::Html)
-                .reply_markup(acknowledge_keyboard(reminder.id))
-                .await;
+            let is_direct = matches!(&reminder.recipient, Recipient::User { .. });
+            let result = match notification_chat_id(chat_id, &reminder.recipient) {
+                Ok(destination) => bot
+                    .send_message(destination, reminder_message(&reminder))
+                    .parse_mode(ParseMode::Html)
+                    .reply_markup(acknowledge_keyboard(chat_id, reminder.id))
+                    .await
+                    .map(|_| ())
+                    .map_err(|error| error.to_string()),
+                Err(error) => Err(error.to_string()),
+            };
+            let delivery_error = result.as_ref().err().cloned();
             let next_attempt = unix_now().saturating_add(30);
             let mut db = store.lock().await;
             let chat = db.chat_mut(chat_id);
@@ -1235,6 +1277,7 @@ async fn reminder_scheduler(bot: Bot, store: SharedStore) {
             match result {
                 Ok(_) => {
                     active.sent_count = active.sent_count.saturating_add(1);
+                    active.delivery_failed = false;
                     active.next_notification_at = if active.sent_count <= 10 {
                         Some(next_attempt)
                     } else {
@@ -1243,22 +1286,54 @@ async fn reminder_scheduler(bot: Bot, store: SharedStore) {
                 }
                 Err(error) => {
                     error!("failed to send reminder {}: {error}", reminder.id);
-                    active.next_notification_at = Some(next_attempt);
+                    if is_direct {
+                        active.delivery_failed = true;
+                        active.next_notification_at = None;
+                    } else {
+                        active.next_notification_at = Some(next_attempt);
+                    }
                 }
             }
             if let Err(error) = db.save().await {
                 error!("failed to persist reminder delivery status: {error:#}");
             }
+            drop(db);
+
+            if is_direct && let Some(error) = delivery_error {
+                error!(
+                    "private delivery for reminder {} failed; target must start the bot: {error}",
+                    reminder.id
+                );
+                if let Err(notice_error) = bot
+                    .send_message(
+                        chat_id,
+                        format!(
+                            "I couldn't send the private reminder to {}. They need to open a 1:1 chat with the bot and press Start.",
+                            recipient_label(&reminder.recipient)
+                        ),
+                    )
+                    .await
+                {
+                    error!("could not report private reminder delivery failure: {notice_error}");
+                }
+            }
         }
+    }
+}
+
+fn notification_chat_id(origin_chat_id: ChatId, recipient: &Recipient) -> Result<ChatId> {
+    match recipient {
+        Recipient::Everyone => Ok(origin_chat_id),
+        Recipient::User { id, .. } => Ok(ChatId(
+            i64::try_from(*id).context("target user id does not fit Telegram chat id")?,
+        )),
     }
 }
 
 fn reminder_message(reminder: &ActiveReminder) -> String {
     let text = match &reminder.recipient {
-        Recipient::Everyone => "Everyone in this chat".to_string(),
-        Recipient::User { id, name } => {
-            format!("<a href=\"tg://user?id={id}\">{}</a>", escape_html(name))
-        }
+        Recipient::Everyone => "everyone in this chat",
+        Recipient::User { .. } => "you",
     };
     let description = if reminder.description.is_empty() {
         String::new()
@@ -1271,11 +1346,23 @@ fn reminder_message(reminder: &ActiveReminder) -> String {
     )
 }
 
-fn acknowledge_keyboard(reminder_id: u64) -> InlineKeyboardMarkup {
+fn acknowledge_keyboard(origin_chat_id: ChatId, reminder_id: u64) -> InlineKeyboardMarkup {
     InlineKeyboardMarkup::new(vec![vec![button(
         "Acknowledge",
-        format!("ack:{reminder_id}"),
+        format!("ack:{}:{reminder_id}", origin_chat_id.0),
     )]])
+}
+
+fn parse_acknowledgment(data: &str, message_chat_id: ChatId) -> Option<(ChatId, u64)> {
+    let payload = data.strip_prefix("ack:")?;
+    if let Some((origin_chat_id, reminder_id)) = payload.split_once(':') {
+        Some((
+            ChatId(origin_chat_id.parse().ok()?),
+            reminder_id.parse().ok()?,
+        ))
+    } else {
+        Some((message_chat_id, payload.parse().ok()?))
+    }
 }
 
 fn cancel_keyboard(chat: &ChatData) -> InlineKeyboardMarkup {
@@ -1640,7 +1727,12 @@ fn init_logging(verbose: bool) {
 
 #[cfg(test)]
 mod tests {
-    use super::{civil_from_days, escape_html, relative_time, utc_timestamp};
+    use super::{
+        civil_from_days, escape_html, notification_chat_id, parse_acknowledgment, relative_time,
+        utc_timestamp,
+    };
+    use crate::data::Recipient;
+    use teloxide::types::ChatId;
 
     #[test]
     fn formats_utc_expiry_times() {
@@ -1654,5 +1746,30 @@ mod tests {
         assert_eq!(relative_time(90_061), "1d 1h");
         assert_eq!(relative_time(3_661), "1h 1m");
         assert_eq!(escape_html("<a & \"b\">"), "&lt;a &amp; &quot;b&quot;&gt;");
+    }
+
+    #[test]
+    fn individual_reminders_go_to_private_chat_and_keep_origin_for_acknowledgment() {
+        let group = ChatId(-100123);
+        assert_eq!(
+            notification_chat_id(
+                group,
+                &Recipient::User {
+                    id: 456,
+                    name: "Alex".into()
+                }
+            )
+            .unwrap(),
+            ChatId(456)
+        );
+        assert_eq!(
+            notification_chat_id(group, &Recipient::Everyone).unwrap(),
+            group
+        );
+        assert_eq!(
+            parse_acknowledgment("ack:-100123:9", ChatId(456)),
+            Some((group, 9))
+        );
+        assert_eq!(parse_acknowledgment("ack:9", group), Some((group, 9)));
     }
 }
