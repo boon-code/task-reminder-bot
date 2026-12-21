@@ -13,8 +13,8 @@ use teloxide::{
     dispatching::UpdateFilterExt,
     prelude::*,
     types::{
-        CallbackQuery, ChatId, InlineKeyboardButton, InlineKeyboardMarkup, Message, ParseMode,
-        UserId,
+        CallbackQuery, ChatId, ForceReply, InlineKeyboardButton, InlineKeyboardMarkup, Message,
+        ParseMode, UserId,
     },
     utils::command::BotCommands,
 };
@@ -204,8 +204,18 @@ async fn text_handler(
     let key = session_key(chat_id, user.id);
     let session = sessions.lock().await.get(&key).cloned();
     let Some(session) = session else {
+        log::debug!(
+            "ignoring text from user {} in chat {} without an active dialog",
+            user.id.0,
+            chat_id.0
+        );
         return Ok(());
     };
+    log::debug!(
+        "processing dialog text from user {} in chat {}",
+        user.id.0,
+        chat_id.0
+    );
 
     match session.mode.clone() {
         Mode::AddName => {
@@ -215,13 +225,12 @@ async fn text_handler(
                     .await?;
                 return Ok(());
             }
-            send_session_prompt(
+            send_force_reply_prompt(
                 &bot,
                 &sessions,
                 key,
                 session,
                 "Reply to this message with a short description for this reminder preset:".into(),
-                InlineKeyboardMarkup::default(),
                 Mode::AddDescription {
                     name: name.to_string(),
                 },
@@ -398,13 +407,12 @@ async fn callback_handler(
     match (session.mode.clone(), data) {
         (Mode::ManageHome, "m:add") => {
             bot.answer_callback_query(query.id).await?;
-            update_session(
+            send_force_reply_prompt(
                 &bot,
                 &sessions,
                 key,
                 session,
                 "Reply to this message with the name for the new reminder preset:".into(),
-                InlineKeyboardMarkup::default(),
                 Mode::AddName,
             )
             .await?;
@@ -481,7 +489,7 @@ async fn callback_handler(
         }
         (Mode::AddSpan { draft }, "m:add-span") => {
             bot.answer_callback_query(query.id).await?;
-            update_session(
+            send_force_reply_prompt(
                 &bot,
                 &sessions,
                 key,
@@ -490,7 +498,6 @@ async fn callback_handler(
                     "Send a duration (for example 15m, 2 hours, or 1 day).\nCurrent: {}",
                     spans_text(&draft.spans)
                 ),
-                InlineKeyboardMarkup::default(),
                 Mode::AddSpan { draft },
             )
             .await?;
@@ -516,40 +523,37 @@ async fn callback_handler(
         }
         (Mode::EditMenu { preset_id }, "m:rename") => {
             bot.answer_callback_query(query.id).await?;
-            update_session(
+            send_force_reply_prompt(
                 &bot,
                 &sessions,
                 key,
                 session,
                 "Reply to this message with the new preset name:".into(),
-                InlineKeyboardMarkup::default(),
                 Mode::EditName { preset_id },
             )
             .await?;
         }
         (Mode::EditMenu { preset_id }, "m:description") => {
             bot.answer_callback_query(query.id).await?;
-            update_session(
+            send_force_reply_prompt(
                 &bot,
                 &sessions,
                 key,
                 session,
                 "Reply to this message with the new description (send /empty to clear it):".into(),
-                InlineKeyboardMarkup::default(),
                 Mode::EditDescription { preset_id },
             )
             .await?;
         }
         (Mode::EditMenu { preset_id }, "m:edit-add-span") => {
             bot.answer_callback_query(query.id).await?;
-            update_session(
+            send_force_reply_prompt(
                 &bot,
                 &sessions,
                 key,
                 session,
                 "Reply to this message with a duration (for example 15m, 2 hours, or 1 day):"
                     .into(),
-                InlineKeyboardMarkup::default(),
                 Mode::EditAddSpan { preset_id },
             )
             .await?;
@@ -685,14 +689,13 @@ async fn callback_handler(
             "r:custom",
         ) => {
             bot.answer_callback_query(query.id).await?;
-            update_session(
+            send_force_reply_prompt(
                 &bot,
                 &sessions,
                 key,
                 session,
                 "Reply to this message with a custom duration, such as 15m, 2 hours, or 1 day:"
                     .into(),
-                InlineKeyboardMarkup::default(),
                 Mode::RemindCustom {
                     preset_id,
                     recipient,
@@ -1328,6 +1331,43 @@ async fn update_session(
         .lock()
         .await
         .insert(key, Session { mode, ..session });
+    Ok(())
+}
+
+async fn send_force_reply_prompt(
+    bot: &Bot,
+    sessions: &SharedSessions,
+    key: SessionKey,
+    session: Session,
+    text: String,
+    mode: Mode,
+) -> Result<()> {
+    let old_message_id = session.message_id;
+    let owner = session.owner;
+    let clear_old_keyboard = matches!(
+        &session.mode,
+        Mode::ManageHome | Mode::EditMenu { .. } | Mode::RemindSpan { .. } | Mode::AddSpan { .. }
+    );
+    let sent = bot
+        .send_message(ChatId(key.0), text)
+        .reply_markup(ForceReply::new())
+        .await?;
+    sessions.lock().await.insert(
+        key,
+        Session {
+            message_id: sent.id,
+            owner,
+            mode,
+        },
+    );
+    if clear_old_keyboard
+        && let Err(error) = bot
+            .edit_message_reply_markup(ChatId(key.0), old_message_id)
+            .reply_markup(InlineKeyboardMarkup::default())
+            .await
+    {
+        log::debug!("could not clear the previous reminder menu: {error}");
+    }
     Ok(())
 }
 
