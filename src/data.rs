@@ -61,6 +61,8 @@ pub(crate) struct ActiveReminder {
     pub next_notification_at: Option<u64>,
     pub sent_count: u8,
     #[serde(default)]
+    pub notification_message_ids: Vec<i32>,
+    #[serde(default)]
     pub delivery_failed: bool,
 }
 

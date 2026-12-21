@@ -201,6 +201,9 @@ async fn text_handler(
     };
     let chat_id = msg.chat.id;
     remember_participant(&store, chat_id, user).await?;
+    if acknowledge_text_reply(&bot, &store, &msg, user.id, text).await? {
+        return Ok(());
+    }
     let key = session_key(chat_id, user.id);
     let session = sessions.lock().await.get(&key).cloned();
     let Some(session) = session else {
@@ -1156,6 +1159,7 @@ async fn create_reminder(
             due_at,
             next_notification_at: Some(due_at),
             sent_count: 0,
+            notification_message_ids: Vec::new(),
             delivery_failed: false,
         });
         db.save().await?;
@@ -1203,17 +1207,7 @@ async fn acknowledge(
         return Ok(());
     }
 
-    let was_active = {
-        let mut db = store.lock().await;
-        let chat = db.chat_mut(origin_chat_id);
-        let previous_len = chat.reminders.len();
-        chat.reminders.retain(|reminder| reminder.id != reminder_id);
-        let removed = previous_len != chat.reminders.len();
-        if removed {
-            db.save().await?;
-        }
-        removed
-    };
+    let was_active = remove_active_reminder(store, origin_chat_id, reminder_id).await?;
     bot.answer_callback_query(query.id.clone())
         .text(if was_active {
             "Reminder acknowledged"
@@ -1227,6 +1221,107 @@ async fn acknowledge(
             .await?;
     }
     Ok(())
+}
+
+async fn acknowledge_text_reply(
+    bot: &Bot,
+    store: &SharedStore,
+    message: &Message,
+    user_id: UserId,
+    text: &str,
+) -> Result<bool> {
+    if !is_acknowledgment_text(text) {
+        return Ok(false);
+    }
+
+    let message_chat_id = message.chat.id;
+    let mut candidates = {
+        let db = store.lock().await;
+        db.data
+            .chats
+            .iter()
+            .filter_map(|(id, chat)| {
+                let origin_chat_id = ChatId(id.parse().ok()?);
+                Some(
+                    chat.reminders
+                        .iter()
+                        .filter(|reminder| {
+                            reminder_matches_acknowledgment_chat(
+                                origin_chat_id,
+                                &reminder.recipient,
+                                message_chat_id,
+                                user_id,
+                            )
+                        })
+                        .map(|reminder| {
+                            (
+                                origin_chat_id,
+                                reminder.id,
+                                reminder.notification_message_ids.clone(),
+                            )
+                        })
+                        .collect::<Vec<_>>(),
+                )
+            })
+            .flatten()
+            .collect::<Vec<_>>()
+    };
+
+    if let Some(reply) = message.reply_to_message() {
+        candidates.retain(|(_, _, notification_ids)| notification_ids.contains(&reply.id.0));
+    }
+
+    match candidates.as_slice() {
+        [] => Ok(false),
+        [(origin_chat_id, reminder_id, _)] => {
+            if remove_active_reminder(store, *origin_chat_id, *reminder_id).await? {
+                bot.send_message(message_chat_id, "Reminder acknowledged.")
+                    .await?;
+            }
+            Ok(true)
+        }
+        _ => {
+            bot.send_message(
+                message_chat_id,
+                "More than one reminder is active here. Reply \"OK\" to the specific reminder you want to acknowledge.",
+            )
+            .await?;
+            Ok(true)
+        }
+    }
+}
+
+async fn remove_active_reminder(
+    store: &SharedStore,
+    origin_chat_id: ChatId,
+    reminder_id: u64,
+) -> Result<bool> {
+    let mut db = store.lock().await;
+    let chat = db.chat_mut(origin_chat_id);
+    let previous_len = chat.reminders.len();
+    chat.reminders.retain(|reminder| reminder.id != reminder_id);
+    let removed = previous_len != chat.reminders.len();
+    if removed {
+        db.save().await?;
+    }
+    Ok(removed)
+}
+
+fn is_acknowledgment_text(text: &str) -> bool {
+    text.trim().eq_ignore_ascii_case("OK")
+}
+
+fn reminder_matches_acknowledgment_chat(
+    origin_chat_id: ChatId,
+    recipient: &Recipient,
+    message_chat_id: ChatId,
+    user_id: UserId,
+) -> bool {
+    let is_recipient = match recipient {
+        Recipient::Everyone => true,
+        Recipient::User { id, .. } => *id == user_id.0,
+    };
+    is_recipient && notification_chat_id(origin_chat_id, recipient).ok() == Some(message_chat_id)
 }
 
 async fn reminder_scheduler(bot: Bot, store: SharedStore) {
@@ -1259,7 +1354,6 @@ async fn reminder_scheduler(bot: Bot, store: SharedStore) {
                     .parse_mode(ParseMode::Html)
                     .reply_markup(acknowledge_keyboard(chat_id, reminder.id))
                     .await
-                    .map(|_| ())
                     .map_err(|error| error.to_string()),
                 Err(error) => Err(error.to_string()),
             };
@@ -1275,9 +1369,10 @@ async fn reminder_scheduler(bot: Bot, store: SharedStore) {
                 continue;
             };
             match result {
-                Ok(_) => {
+                Ok(message) => {
                     active.sent_count = active.sent_count.saturating_add(1);
                     active.delivery_failed = false;
+                    active.notification_message_ids.push(message.id.0);
                     active.next_notification_at = if active.sent_count <= 10 {
                         Some(next_attempt)
                     } else {
@@ -1728,11 +1823,11 @@ fn init_logging(verbose: bool) {
 #[cfg(test)]
 mod tests {
     use super::{
-        civil_from_days, escape_html, notification_chat_id, parse_acknowledgment, relative_time,
-        utc_timestamp,
+        civil_from_days, escape_html, is_acknowledgment_text, notification_chat_id,
+        parse_acknowledgment, relative_time, reminder_matches_acknowledgment_chat, utc_timestamp,
     };
     use crate::data::Recipient;
-    use teloxide::types::ChatId;
+    use teloxide::types::{ChatId, UserId};
 
     #[test]
     fn formats_utc_expiry_times() {
@@ -1771,5 +1866,35 @@ mod tests {
             Some((group, 9))
         );
         assert_eq!(parse_acknowledgment("ack:9", group), Some((group, 9)));
+    }
+
+    #[test]
+    fn text_acknowledgments_are_scoped_to_the_delivery_chat_and_recipient() {
+        let group = ChatId(-100123);
+        let target = UserId(456);
+        let individual = Recipient::User {
+            id: target.0,
+            name: "Alex".into(),
+        };
+        assert!(reminder_matches_acknowledgment_chat(
+            group,
+            &individual,
+            ChatId(456),
+            target
+        ));
+        assert!(!reminder_matches_acknowledgment_chat(
+            group,
+            &individual,
+            ChatId(456),
+            UserId(789)
+        ));
+        assert!(reminder_matches_acknowledgment_chat(
+            group,
+            &Recipient::Everyone,
+            group,
+            UserId(789)
+        ));
+        assert!(!is_acknowledgment_text("Okay"));
+        assert!(is_acknowledgment_text(" ok "));
     }
 }
