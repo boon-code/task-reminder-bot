@@ -7,7 +7,10 @@ use std::{
 
 use anyhow::{Context, Result};
 use clap::Parser;
-use data::{ActiveReminder, ChatData, Participant, Preset, Recipient, Store, duration_label};
+use data::{
+    Assignee, ChatData, Database, DeliveredMessage, Participant, RecurringDefinition, Reminder,
+    SilentSpan, Store, Task, TaskStatus, Template,
+};
 use log::{error, info, warn};
 use teloxide::{
     dispatching::UpdateFilterExt,
@@ -24,20 +27,21 @@ use tokio::{
 };
 
 mod data;
+mod time;
 
 type SharedStore = Arc<Mutex<Store>>;
 type SessionKey = (i64, u64);
 type SharedSessions = Arc<Mutex<HashMap<SessionKey, Session>>>;
 
-const PARTICIPANTS_PER_PAGE: usize = 40;
+const PERIODIC_INTERVAL_SECONDS: u64 = 10;
 
 #[derive(Parser, Debug)]
-#[command(name = "remind-bot", about = "Telegram reminder bot")]
+#[command(name = "remind-bot", about = "Task reminder bot")]
 struct Args {
     /// Telegram bot token, or a path to a file containing the token.
     token: String,
 
-    /// Path to the reminder database.
+    /// Path to the task database.
     #[arg(long, default_value = "reminders.json")]
     database: PathBuf,
 
@@ -47,19 +51,23 @@ struct Args {
 }
 
 #[derive(Clone, Debug, BotCommands)]
-#[command(rename_rule = "lowercase", description = "Reminder Bot")]
+#[command(rename_rule = "lowercase", description = "Task Reminder Bot")]
 enum Command {
-    #[command(description = "Schedule a reminder")]
-    Remind,
-    #[command(description = "Manage reminder presets")]
+    #[command(description = "Create a task")]
+    New,
+    #[command(description = "Show tasks")]
+    Tasks,
+    #[command(description = "Manage task templates")]
+    Template,
+    #[command(description = "Reschedule a task reminder")]
+    Reschedule,
+    #[command(description = "Manage recurring tasks")]
+    Reoccur,
+    #[command(description = "Manage your settings")]
     Manage,
-    #[command(description = "Show active reminders")]
-    Show,
-    #[command(description = "Cancel a running reminder")]
-    Cancel,
     #[command(description = "Show this help")]
     Help,
-    #[command(description = "Start using the reminder bot")]
+    #[command(description = "Start using the bot")]
     Start,
 }
 
@@ -71,44 +79,110 @@ struct Session {
 }
 
 #[derive(Clone)]
+struct TaskDraft {
+    creator_id: u64,
+    description: String,
+    display_name: Option<String>,
+    reminder_suggestions: Vec<String>,
+    assignee: Option<Assignee>,
+}
+
+#[derive(Clone)]
+struct RecurringDraft {
+    name: String,
+    description: String,
+    time_spec: String,
+    assignee: Option<Assignee>,
+}
+
+#[derive(Clone)]
 enum Mode {
-    ManageHome,
-    ManageDeleteConfirm {
-        preset_id: u64,
+    NewStart,
+    NewTemplates {
+        with_reminder: bool,
     },
-    AddName,
-    AddDescription {
+    NewDescription {
+        with_reminder: bool,
+    },
+    NewAssign {
+        draft: TaskDraft,
+        with_reminder: bool,
+    },
+    NewTime {
+        draft: TaskDraft,
+        choices: Vec<String>,
+    },
+    TemplateHome,
+    TemplateNewName,
+    TemplateNewDescription {
         name: String,
     },
-    AddSpan {
-        draft: Preset,
+    TemplateEdit {
+        id: u64,
     },
-    EditMenu {
-        preset_id: u64,
+    TemplateRename {
+        id: u64,
     },
-    EditName {
-        preset_id: u64,
+    TemplateDescription {
+        id: u64,
     },
-    EditDescription {
-        preset_id: u64,
+    TemplateAddSuggestion {
+        id: u64,
     },
-    EditAddSpan {
-        preset_id: u64,
+    TemplateDefaultAssignee {
+        id: u64,
     },
-    RemindPreset,
-    RemindRecipient {
-        preset_id: u64,
-        offset: usize,
+    TemplateDeleteConfirm {
+        id: u64,
     },
-    RemindSpan {
-        preset_id: u64,
-        recipient: Recipient,
+    ManageHome,
+    ManageAddReschedule,
+    ManageRemoveReschedule,
+    ManageSilentFrom,
+    ManageSilentUntil {
+        from: String,
     },
-    RemindCustom {
-        preset_id: u64,
-        recipient: Recipient,
+    ManageRemoveSilent,
+    ManageTimeZone,
+    ManageCleanupTime,
+    TaskList,
+    RescheduleSelection,
+    SnoozeSelect {
+        origin_chat_id: i64,
+        task_id: u64,
+        return_to_tasks: bool,
     },
-    CancelSelection,
+    SnoozeCustom {
+        origin_chat_id: i64,
+        task_id: u64,
+        return_to_tasks: bool,
+    },
+    ReoccurHome,
+    ReoccurName,
+    ReoccurDescription {
+        name: String,
+    },
+    ReoccurTime {
+        draft: RecurringDraft,
+    },
+    ReoccurAssignee {
+        draft: RecurringDraft,
+    },
+    ReoccurEdit {
+        id: u64,
+    },
+    ReoccurRename {
+        id: u64,
+    },
+    ReoccurEditDescription {
+        id: u64,
+    },
+    ReoccurEditTime {
+        id: u64,
+    },
+    ReoccurEditAssignee {
+        id: u64,
+    },
 }
 
 #[tokio::main]
@@ -126,7 +200,8 @@ async fn main() -> Result<()> {
         warn!("could not register Telegram commands: {error}");
     }
 
-    let scheduler = tokio::spawn(reminder_scheduler(bot.clone(), store.clone()));
+    reconcile_recurring_after_startup(&store).await?;
+    let scheduler = tokio::spawn(periodic_handler(bot.clone(), store.clone()));
     let handler = dptree::entry()
         .branch(
             Update::filter_message()
@@ -135,7 +210,7 @@ async fn main() -> Result<()> {
         )
         .branch(Update::filter_callback_query().endpoint(callback_handler));
 
-    info!("Reminder bot started");
+    info!("Task reminder bot started");
     Dispatcher::builder(bot, handler)
         .dependencies(dptree::deps![store, sessions])
         .enable_ctrlc_handler()
@@ -164,20 +239,29 @@ async fn command_handler(
     let Some(user) = msg.from.as_ref() else {
         return Ok(());
     };
-    remember_participant(&store, chat_id, user).await?;
+    remember_participant(&store, chat_id, user, msg.chat.title()).await?;
     let key = session_key(chat_id, user.id);
     close_session(&bot, &sessions, key).await;
 
     match command {
-        Command::Remind => start_remind(&bot, &store, &sessions, chat_id, user.id).await?,
-        Command::Manage => start_manage(&bot, &store, &sessions, chat_id, user.id).await?,
-        Command::Show => show_active(&bot, &store, chat_id).await?,
-        Command::Cancel => start_cancel(&bot, &store, &sessions, chat_id, user.id).await?,
+        Command::New => start_new(&bot, &sessions, chat_id, user.id).await?,
+        Command::Tasks => show_task_list(&bot, &store, &sessions, chat_id, user.id, None).await?,
+        Command::Template => start_template_menu(&bot, &store, &sessions, chat_id, user.id).await?,
+        Command::Reschedule => start_reschedule(&bot, &store, &sessions, chat_id, user.id).await?,
+        Command::Reoccur => start_recurring_menu(&bot, &store, &sessions, chat_id, user.id).await?,
+        Command::Manage => {
+            if chat_id.0 > 0 {
+                show_manage_home(&bot, &store, &sessions, key, user.id, None).await?;
+            } else {
+                bot.send_message(chat_id, "Use /manage in a private chat with me.")
+                    .await?;
+            }
+        }
         Command::Help | Command::Start => {
             bot.send_message(
                 chat_id,
                 format!(
-                    "Create and manage reminders with the buttons below.\n\n{}",
+                    "Create tasks, set reminders, and manage templates.\n\n{}",
                     Command::descriptions()
                 ),
             )
@@ -200,172 +284,418 @@ async fn text_handler(
         return Ok(());
     };
     let chat_id = msg.chat.id;
-    remember_participant(&store, chat_id, user).await?;
-    if acknowledge_text_reply(&bot, &store, &msg, user.id, text).await? {
+    remember_participant(&store, chat_id, user, msg.chat.title()).await?;
+    if is_ok_reply(text) && handle_ok_reply(&bot, &store, &msg, user.id).await? {
         return Ok(());
     }
     let key = session_key(chat_id, user.id);
     let session = sessions.lock().await.get(&key).cloned();
     let Some(session) = session else {
-        log::debug!(
-            "ignoring text from user {} in chat {} without an active dialog",
-            user.id.0,
-            chat_id.0
-        );
         return Ok(());
     };
-    log::debug!(
-        "processing dialog text from user {} in chat {}",
-        user.id.0,
-        chat_id.0
-    );
+    if text.trim().is_empty() {
+        finish_session(&bot, &sessions, key, session).await?;
+        bot.send_message(chat_id, "Cancelled.").await?;
+        return Ok(());
+    }
 
     match session.mode.clone() {
-        Mode::AddName => {
-            let name = text.trim();
-            if name.is_empty() || name.chars().count() > 60 {
-                bot.send_message(chat_id, "Enter a name between 1 and 60 characters.")
-                    .await?;
+        Mode::NewDescription { with_reminder } => {
+            let Some(description) = accept_input(&bot, chat_id, checked_description(text)).await?
+            else {
                 return Ok(());
-            }
-            send_force_reply_prompt(
+            };
+            let draft = TaskDraft {
+                creator_id: user.id.0,
+                description,
+                display_name: None,
+                reminder_suggestions: Vec::new(),
+                assignee: None,
+            };
+            continue_task_creation(&bot, &store, &sessions, key, session, draft, with_reminder)
+                .await?;
+        }
+        Mode::NewTime { draft, .. } => {
+            let Some(spec) = accept_input(&bot, chat_id, checked_time_spec(text, false)).await?
+            else {
+                return Ok(());
+            };
+            create_task(&bot, &store, &sessions, key, session, draft, Some(&spec)).await?;
+        }
+        Mode::TemplateNewName => {
+            let Some(name) = accept_input(&bot, chat_id, checked_name(text)).await? else {
+                return Ok(());
+            };
+            prompt(
                 &bot,
                 &sessions,
                 key,
                 session,
-                "Reply to this message with a short description for this reminder preset:".into(),
-                Mode::AddDescription {
-                    name: name.to_string(),
+                "Enter a description for this template:".into(),
+                Mode::TemplateNewDescription { name },
+            )
+            .await?;
+        }
+        Mode::TemplateNewDescription { name } => {
+            let Some(description) = accept_input(&bot, chat_id, checked_description(text)).await?
+            else {
+                return Ok(());
+            };
+            let id = create_template(&store, chat_id, name, description).await?;
+            show_template_edit(&bot, &store, &sessions, key, session, id).await?;
+        }
+        Mode::TemplateRename { id } => {
+            let Some(name) = accept_input(&bot, chat_id, checked_name(text)).await? else {
+                return Ok(());
+            };
+            {
+                let mut db = store.lock().await;
+                let chat = db.chat_mut(chat_id);
+                let template =
+                    find_template_mut(chat, id).context("template disappeared during rename")?;
+                template.name = name;
+                db.save().await?;
+            }
+            show_template_edit(&bot, &store, &sessions, key, session, id).await?;
+        }
+        Mode::TemplateDescription { id } => {
+            let Some(description) = accept_input(&bot, chat_id, checked_description(text)).await?
+            else {
+                return Ok(());
+            };
+            {
+                let mut db = store.lock().await;
+                let template = find_template_mut(db.chat_mut(chat_id), id)
+                    .context("template disappeared during edit")?;
+                template.description = description;
+                db.save().await?;
+            }
+            show_template_edit(&bot, &store, &sessions, key, session, id).await?;
+        }
+        Mode::TemplateAddSuggestion { id } => {
+            let Some(value) = accept_input(&bot, chat_id, checked_time_spec(text, false)).await?
+            else {
+                return Ok(());
+            };
+            {
+                let mut db = store.lock().await;
+                let template = find_template_mut(db.chat_mut(chat_id), id)
+                    .context("template disappeared while adding a reminder suggestion")?;
+                if !template.reminder_suggestions.contains(&value) {
+                    template.reminder_suggestions.push(value);
+                }
+                db.save().await?;
+            }
+            show_template_edit(&bot, &store, &sessions, key, session, id).await?;
+        }
+        Mode::ManageAddReschedule => {
+            let Some(value) = accept_input(&bot, chat_id, checked_time_spec(text, false)).await?
+            else {
+                return Ok(());
+            };
+            {
+                let mut db = store.lock().await;
+                let settings = db.settings_mut(user.id.0);
+                if !settings.reschedule_presets.contains(&value) {
+                    settings.reschedule_presets.push(value);
+                }
+                db.save().await?;
+            }
+            show_manage_home(&bot, &store, &sessions, key, user.id, Some(session)).await?;
+        }
+        Mode::ManageSilentFrom => {
+            if let Err(error) = time::parse_local_rule(text) {
+                bot.send_message(chat_id, error.to_string()).await?;
+                return Ok(());
+            }
+            prompt(
+                &bot,
+                &sessions,
+                key,
+                session,
+                "Enter the end of the silent time span:".into(),
+                Mode::ManageSilentUntil {
+                    from: text.trim().to_ascii_lowercase(),
                 },
             )
             .await?;
         }
-        Mode::AddDescription { name } => {
-            let description = text.trim();
-            if description.chars().count() > 500 {
-                bot.send_message(chat_id, "Keep the description under 500 characters.")
-                    .await?;
+        Mode::ManageSilentUntil { from } => {
+            if let Err(error) = time::parse_local_rule(text) {
+                bot.send_message(chat_id, error.to_string()).await?;
                 return Ok(());
             }
-            let id = allocate_preset_id(&store, chat_id).await?;
-            let draft = Preset {
-                id,
-                name,
-                description: description.to_string(),
-                spans: Vec::new(),
+            {
+                let mut db = store.lock().await;
+                db.settings_mut(user.id.0).silent_spans.push(SilentSpan {
+                    from,
+                    until: text.trim().to_ascii_lowercase(),
+                });
+                db.save().await?;
+            }
+            show_manage_home(&bot, &store, &sessions, key, user.id, Some(session)).await?;
+        }
+        Mode::ManageTimeZone => {
+            let Some(zone) = accept_input(&bot, chat_id, time::parse_zone(text)).await? else {
+                return Ok(());
             };
-            send_session_prompt(
+            {
+                let mut db = store.lock().await;
+                db.settings_mut(user.id.0).time_zone = zone.name().to_string();
+                for chat in db.data.chats.values_mut() {
+                    for definition in chat
+                        .recurring
+                        .iter_mut()
+                        .filter(|definition| definition.creator_id == user.id.0)
+                    {
+                        let rule = match time::TimeSpec::parse(&definition.time_spec)? {
+                            time::TimeSpec::Absolute(rule) => rule,
+                            time::TimeSpec::Duration(_) => {
+                                anyhow::bail!("recurring definition has a relative time")
+                            }
+                        };
+                        definition.time_zone = zone.name().to_string();
+                        definition.next_at = time::next_occurrence(&rule, unix_now(), zone)
+                            .context("could not update a recurring task's time zone")?
+                            .timestamp() as u64;
+                    }
+                }
+                db.save().await?;
+            }
+            show_manage_home(&bot, &store, &sessions, key, user.id, Some(session)).await?;
+        }
+        Mode::ManageCleanupTime => {
+            let Some(cleanup) = accept_input(&bot, chat_id, time::parse_clock(text)).await? else {
+                return Ok(());
+            };
+            let cleanup = cleanup.format("%H:%M").to_string();
+            {
+                let mut db = store.lock().await;
+                db.settings_mut(user.id.0).cleanup_time = cleanup;
+                db.save().await?;
+            }
+            show_manage_home(&bot, &store, &sessions, key, user.id, Some(session)).await?;
+        }
+        Mode::SnoozeCustom {
+            origin_chat_id,
+            task_id,
+            return_to_tasks,
+        } => {
+            let Some(spec) = accept_input(&bot, chat_id, checked_time_spec(text, false)).await?
+            else {
+                return Ok(());
+            };
+            reschedule_task(
+                &bot,
+                &store,
+                &sessions,
+                key,
+                session,
+                origin_chat_id,
+                task_id,
+                user.id,
+                &spec,
+                return_to_tasks,
+            )
+            .await?;
+        }
+        Mode::SnoozeSelect {
+            origin_chat_id,
+            task_id,
+            return_to_tasks,
+        } => {
+            let Some(spec) = accept_input(&bot, chat_id, checked_time_spec(text, false)).await?
+            else {
+                return Ok(());
+            };
+            reschedule_task(
+                &bot,
+                &store,
+                &sessions,
+                key,
+                session,
+                origin_chat_id,
+                task_id,
+                user.id,
+                &spec,
+                return_to_tasks,
+            )
+            .await?;
+        }
+        Mode::ReoccurName => {
+            let Some(name) = accept_input(&bot, chat_id, checked_name(text)).await? else {
+                return Ok(());
+            };
+            prompt(
                 &bot,
                 &sessions,
                 key,
                 session,
-                "Preset created. Add a suggested time span, or finish without one:".into(),
-                add_span_keyboard(),
-                Mode::AddSpan { draft },
+                "Enter a description for this recurring task:".into(),
+                Mode::ReoccurDescription { name },
             )
             .await?;
         }
-        Mode::AddSpan { mut draft } => match data::parse_duration(text) {
-            Ok(seconds) => {
-                if draft.spans.contains(&seconds) {
-                    bot.send_message(chat_id, "That time span is already in this preset.")
-                        .await?;
-                    return Ok(());
+        Mode::ReoccurDescription { name } => {
+            let Some(description) = accept_input(&bot, chat_id, checked_description(text)).await?
+            else {
+                return Ok(());
+            };
+            let draft = RecurringDraft {
+                name,
+                description,
+                time_spec: String::new(),
+                assignee: None,
+            };
+            prompt(
+                &bot,
+                &sessions,
+                key,
+                session,
+                "Enter a recurring time, such as 8:00, monday, 8:00, 21, 8:00, or 21.10, 8:00:"
+                    .into(),
+                Mode::ReoccurTime { draft },
+            )
+            .await?;
+        }
+        Mode::ReoccurTime { mut draft } => {
+            let Some(spec) = accept_input(&bot, chat_id, checked_time_spec(text, true)).await?
+            else {
+                return Ok(());
+            };
+            draft.time_spec = spec;
+            continue_recurring_creation(&bot, &store, &sessions, key, session, draft).await?;
+        }
+        Mode::ReoccurRename { id } => {
+            let Some(name) = accept_input(&bot, chat_id, checked_name(text)).await? else {
+                return Ok(());
+            };
+            {
+                let mut db = store.lock().await;
+                let recurring = find_recurring_mut(db.chat_mut(chat_id), id)
+                    .context("recurring task disappeared during rename")?;
+                recurring.name = name;
+                db.save().await?;
+            }
+            show_recurring_edit(&bot, &store, &sessions, key, session, id).await?;
+        }
+        Mode::ReoccurEditDescription { id } => {
+            let Some(description) = accept_input(&bot, chat_id, checked_description(text)).await?
+            else {
+                return Ok(());
+            };
+            {
+                let mut db = store.lock().await;
+                let recurring = find_recurring_mut(db.chat_mut(chat_id), id)
+                    .context("recurring task disappeared during edit")?;
+                recurring.description = description;
+                db.save().await?;
+            }
+            show_recurring_edit(&bot, &store, &sessions, key, session, id).await?;
+        }
+        Mode::ReoccurEditTime { id } => {
+            let Some(spec) = accept_input(&bot, chat_id, checked_time_spec(text, true)).await?
+            else {
+                return Ok(());
+            };
+            let creator_id = session.owner.0;
+            let zone = {
+                let db = store.lock().await;
+                time::parse_zone(&db.settings(creator_id).time_zone)?
+            };
+            let next_at = time::TimeSpec::parse(&spec)?.resolve(unix_now(), zone)?;
+            {
+                let mut db = store.lock().await;
+                let recurring = find_recurring_mut(db.chat_mut(chat_id), id)
+                    .context("recurring task disappeared during schedule edit")?;
+                recurring.time_spec = spec;
+                recurring.time_zone = zone.name().to_string();
+                recurring.next_at = next_at;
+                db.save().await?;
+            }
+            show_recurring_edit(&bot, &store, &sessions, key, session, id).await?;
+        }
+        Mode::ManageHome => {
+            if let Ok(value) = checked_time_spec(text, false) {
+                let mut db = store.lock().await;
+                let presets = &mut db.settings_mut(user.id.0).reschedule_presets;
+                if !presets.contains(&value) {
+                    presets.push(value);
                 }
-                draft.spans.push(seconds);
-                draft.spans.sort_unstable();
-                send_session_prompt(
-                    &bot,
-                    &sessions,
-                    key,
-                    session,
-                    format!(
-                        "Suggested times: {}\nAdd another or finish.",
-                        spans_text(&draft.spans)
-                    ),
-                    add_span_keyboard(),
-                    Mode::AddSpan { draft },
+                db.save().await?;
+                drop(db);
+                show_manage_home(&bot, &store, &sessions, key, user.id, Some(session)).await?;
+            } else {
+                bot.send_message(
+                    chat_id,
+                    "Choose a settings button or send a valid rescheduling time.",
                 )
                 .await?;
             }
-            Err(error) => {
-                bot.send_message(chat_id, error).await?;
-            }
-        },
-        Mode::EditName { preset_id } => {
-            let name = text.trim();
-            if name.is_empty() || name.chars().count() > 60 {
-                bot.send_message(chat_id, "Enter a name between 1 and 60 characters.")
-                    .await?;
-                return Ok(());
-            }
-            {
-                let mut db = store.lock().await;
-                let chat = db.chat_mut(chat_id);
-                if let Some(preset) = chat.presets.iter_mut().find(|p| p.id == preset_id) {
-                    preset.name = name.to_string();
-                }
-                db.save().await?;
-            }
-            show_edit_menu(&bot, &store, &sessions, key, session, preset_id).await?;
         }
-        Mode::EditDescription { preset_id } => {
-            let description = if text.trim() == "/empty" {
-                ""
-            } else {
-                text.trim()
-            };
-            if description.chars().count() > 500 {
-                bot.send_message(chat_id, "Keep the description under 500 characters.")
-                    .await?;
-                return Ok(());
-            }
-            {
-                let mut db = store.lock().await;
-                let chat = db.chat_mut(chat_id);
-                if let Some(preset) = chat.presets.iter_mut().find(|p| p.id == preset_id) {
-                    preset.description = description.to_string();
-                }
-                db.save().await?;
-            }
-            show_edit_menu(&bot, &store, &sessions, key, session, preset_id).await?;
-        }
-        Mode::EditAddSpan { preset_id } => match data::parse_duration(text) {
-            Ok(seconds) => {
+        Mode::TemplateEdit { id } => {
+            if let Ok(value) = checked_time_spec(text, false) {
                 {
                     let mut db = store.lock().await;
-                    let chat = db.chat_mut(chat_id);
-                    if let Some(preset) = chat.presets.iter_mut().find(|p| p.id == preset_id)
-                        && !preset.spans.contains(&seconds)
-                    {
-                        preset.spans.push(seconds);
-                        preset.spans.sort_unstable();
+                    let template = find_template_mut(db.chat_mut(chat_id), id)
+                        .context("template disappeared while adding a reminder suggestion")?;
+                    if !template.reminder_suggestions.contains(&value) {
+                        template.reminder_suggestions.push(value);
                     }
                     db.save().await?;
                 }
-                show_edit_menu(&bot, &store, &sessions, key, session, preset_id).await?;
-            }
-            Err(error) => {
-                bot.send_message(chat_id, error).await?;
-            }
-        },
-        Mode::RemindCustom {
-            preset_id,
-            recipient,
-        } => match data::parse_duration(text) {
-            Ok(seconds) => {
-                create_reminder(
-                    &bot, &store, &sessions, key, session, chat_id, preset_id, recipient, seconds,
+                show_template_edit(&bot, &store, &sessions, key, session, id).await?;
+            } else {
+                bot.send_message(
+                    chat_id,
+                    "Use the template buttons or send a valid reminder time to add a suggestion.",
                 )
                 .await?;
             }
-            Err(error) => {
-                bot.send_message(chat_id, error).await?;
-            }
-        },
-        _ => {
-            bot.send_message(chat_id, "Use the buttons on the reminder menu.")
+        }
+        Mode::ReoccurEdit { id } => {
+            if let Ok(spec) = checked_time_spec(text, true) {
+                let zone = {
+                    let db = store.lock().await;
+                    time::parse_zone(&db.settings(session.owner.0).time_zone)?
+                };
+                let next_at = time::TimeSpec::parse(&spec)?.resolve(unix_now(), zone)?;
+                {
+                    let mut db = store.lock().await;
+                    let recurring = find_recurring_mut(db.chat_mut(chat_id), id)
+                        .context("recurring task disappeared while changing its time")?;
+                    recurring.time_spec = spec;
+                    recurring.time_zone = zone.name().to_string();
+                    recurring.next_at = next_at;
+                    db.save().await?;
+                }
+                show_recurring_edit(&bot, &store, &sessions, key, session, id).await?;
+            } else {
+                bot.send_message(
+                    chat_id,
+                    "Use the recurring-task buttons or send a valid absolute time rule.",
+                )
                 .await?;
+            }
+        }
+        Mode::ManageRemoveReschedule
+        | Mode::ManageRemoveSilent
+        | Mode::TaskList
+        | Mode::RescheduleSelection
+        | Mode::NewStart
+        | Mode::NewTemplates { .. }
+        | Mode::NewAssign { .. }
+        | Mode::TemplateHome
+        | Mode::TemplateDefaultAssignee { .. }
+        | Mode::TemplateDeleteConfirm { .. }
+        | Mode::ReoccurHome
+        | Mode::ReoccurAssignee { .. }
+        | Mode::ReoccurEditAssignee { .. } => {
+            bot.send_message(
+                chat_id,
+                "Use the menu buttons or send a valid custom value.",
+            )
+            .await?;
         }
     }
     Ok(())
@@ -386,22 +716,96 @@ async fn callback_handler(
     let chat_id = message.chat().id;
     let message_id = message.id();
     let data = query.data.as_deref().unwrap_or_default();
+    let key = session_key(chat_id, query.from.id);
 
-    if let Some((origin_chat_id, id)) = parse_acknowledgment(data, chat_id) {
-        acknowledge(
-            &bot,
-            &store,
-            &query,
-            origin_chat_id,
-            chat_id,
-            message_id,
-            id,
-        )
-        .await?;
+    if let Some((action, origin, task_id)) = parse_task_action(data) {
+        match action {
+            "done" | "reopen" => {
+                let status = if action == "done" {
+                    TaskStatus::Completed
+                } else {
+                    TaskStatus::Open
+                };
+                let changed =
+                    set_task_status(&store, origin, task_id, query.from.id, chat_id, status)
+                        .await?;
+                bot.answer_callback_query(query.id.clone())
+                    .text(if changed {
+                        if action == "done" {
+                            "Task completed"
+                        } else {
+                            "Task reopened"
+                        }
+                    } else {
+                        "This task is no longer available"
+                    })
+                    .await?;
+                let session = sessions.lock().await.get(&key).cloned();
+                if changed
+                    && session.as_ref().is_some_and(|session| {
+                        session.message_id == message_id && matches!(&session.mode, Mode::TaskList)
+                    })
+                {
+                    show_task_list(
+                        &bot,
+                        &store,
+                        &sessions,
+                        chat_id,
+                        query.from.id,
+                        Some(message_id),
+                    )
+                    .await?;
+                } else if changed {
+                    bot.edit_message_text(chat_id, message_id, "Task status updated.")
+                        .reply_markup(InlineKeyboardMarkup::default())
+                        .await?;
+                }
+            }
+            "snooze" => {
+                let task = get_task(&store, origin, task_id).await;
+                let Some(task) = task else {
+                    bot.answer_callback_query(query.id)
+                        .text("This task is no longer available")
+                        .await?;
+                    return Ok(());
+                };
+                if task.status != TaskStatus::Open
+                    || !task_can_be_managed(&task, chat_id, query.from.id)
+                    || task.reminder.is_none()
+                {
+                    bot.answer_callback_query(query.id)
+                        .text("This reminder is not available to you")
+                        .await?;
+                    return Ok(());
+                }
+                bot.answer_callback_query(query.id).await?;
+                let return_to_tasks = sessions.lock().await.get(&key).is_some_and(|session| {
+                    session.message_id == message_id
+                        && matches!(&session.mode, Mode::TaskList | Mode::RescheduleSelection)
+                });
+                show_snooze_menu(
+                    &bot,
+                    &store,
+                    &sessions,
+                    key,
+                    query.from.id,
+                    origin,
+                    task_id,
+                    return_to_tasks,
+                    message_id,
+                    chat_id,
+                )
+                .await?;
+            }
+            _ => {
+                bot.answer_callback_query(query.id.clone())
+                    .text("That action is not available")
+                    .await?;
+            }
+        }
         return Ok(());
     }
 
-    let key = session_key(chat_id, query.from.id);
     let session = sessions.lock().await.get(&key).cloned();
     let Some(session) = session else {
         bot.answer_callback_query(query.id.clone())
@@ -417,500 +821,1169 @@ async fn callback_handler(
     }
 
     match (session.mode.clone(), data) {
-        (Mode::ManageHome, "m:add") => {
+        (Mode::NewStart, "new:template:yes") => {
             bot.answer_callback_query(query.id).await?;
-            send_force_reply_prompt(
+            show_new_templates(&bot, &store, &sessions, key, session, true).await?;
+        }
+        (Mode::NewStart, "new:template:no") => {
+            bot.answer_callback_query(query.id).await?;
+            show_new_templates(&bot, &store, &sessions, key, session, false).await?;
+        }
+        (Mode::NewStart, "new:direct:yes") => {
+            bot.answer_callback_query(query.id).await?;
+            prompt(
                 &bot,
                 &sessions,
                 key,
                 session,
-                "Reply to this message with the name for the new reminder preset:".into(),
-                Mode::AddName,
+                "Enter a description for the task:".into(),
+                Mode::NewDescription {
+                    with_reminder: true,
+                },
             )
             .await?;
         }
-        (Mode::ManageHome, "m:done") | (Mode::CancelSelection, "c:done") => {
+        (Mode::NewStart, "new:direct:no") => {
             bot.answer_callback_query(query.id).await?;
-            finish_session(&bot, &sessions, key, session).await?
+            prompt(
+                &bot,
+                &sessions,
+                key,
+                session,
+                "Enter a description for the task:".into(),
+                Mode::NewDescription {
+                    with_reminder: false,
+                },
+            )
+            .await?;
+        }
+        (Mode::NewStart, "new:cancel") | (Mode::NewTemplates { .. }, "new:cancel") => {
+            bot.answer_callback_query(query.id).await?;
+            finish_session(&bot, &sessions, key, session).await?;
+        }
+        (Mode::NewTemplates { with_reminder }, _) if data.starts_with("new:tpl:") => {
+            let Some(template_id) = parse_id(data, "new:tpl:") else {
+                answer_invalid(&bot, &query).await?;
+                return Ok(());
+            };
+            let template = store
+                .lock()
+                .await
+                .chat(chat_id)
+                .templates
+                .into_iter()
+                .find(|template| template.id == template_id);
+            let Some(template) = template else {
+                bot.answer_callback_query(query.id)
+                    .text("That template is no longer available")
+                    .await?;
+                return Ok(());
+            };
+            bot.answer_callback_query(query.id).await?;
+            let draft = TaskDraft {
+                creator_id: query.from.id.0,
+                description: template.description,
+                display_name: Some(template.name),
+                reminder_suggestions: template.reminder_suggestions,
+                assignee: template.default_assignee,
+            };
+            continue_task_creation(&bot, &store, &sessions, key, session, draft, with_reminder)
+                .await?;
         }
         (
-            Mode::RemindPreset
-            | Mode::RemindRecipient { .. }
-            | Mode::RemindSpan { .. }
-            | Mode::RemindCustom { .. },
-            "r:cancel",
+            Mode::NewAssign {
+                mut draft,
+                with_reminder,
+            },
+            "new:assign:everyone",
         ) => {
+            draft.assignee = Some(Assignee::Everyone);
             bot.answer_callback_query(query.id).await?;
-            finish_session(&bot, &sessions, key, session).await?
+            continue_task_creation(&bot, &store, &sessions, key, session, draft, with_reminder)
+                .await?;
         }
-        (Mode::ManageHome, _) if data.starts_with("m:edit:") => {
-            let Some(preset_id) = parse_id(data, "m:edit:") else {
+        (
+            Mode::NewAssign {
+                mut draft,
+                with_reminder,
+            },
+            _,
+        ) if data.starts_with("new:assign:user:") => {
+            let Some(user_id) = parse_id(data, "new:assign:user:") else {
+                answer_invalid(&bot, &query).await?;
+                return Ok(());
+            };
+            let participant = store
+                .lock()
+                .await
+                .chat(chat_id)
+                .participants
+                .into_iter()
+                .find(|participant| participant.id == user_id);
+            let Some(participant) = participant else {
+                bot.answer_callback_query(query.id)
+                    .text("That person is no longer available")
+                    .await?;
+                return Ok(());
+            };
+            draft.assignee = Some(Assignee::User {
+                id: participant.id,
+                name: participant.name,
+            });
+            bot.answer_callback_query(query.id).await?;
+            continue_task_creation(&bot, &store, &sessions, key, session, draft, with_reminder)
+                .await?;
+        }
+        (Mode::NewAssign { .. }, "new:cancel") | (Mode::NewTime { .. }, "new:cancel") => {
+            bot.answer_callback_query(query.id).await?;
+            finish_session(&bot, &sessions, key, session).await?;
+        }
+        (Mode::NewTime { draft, choices }, _) if data.starts_with("new:time:") => {
+            let Some(index) = parse_id(data, "new:time:").and_then(|i| usize::try_from(i).ok())
+            else {
+                answer_invalid(&bot, &query).await?;
+                return Ok(());
+            };
+            let Some(spec) = choices.get(index) else {
                 answer_invalid(&bot, &query).await?;
                 return Ok(());
             };
             bot.answer_callback_query(query.id).await?;
-            show_edit_menu(&bot, &store, &sessions, key, session, preset_id).await?;
+            create_task(&bot, &store, &sessions, key, session, draft, Some(spec)).await?;
         }
-        (Mode::ManageHome, _) if data.starts_with("m:delete:") => {
-            let Some(preset_id) = parse_id(data, "m:delete:") else {
+        (Mode::NewTime { draft, .. }, "new:custom") => {
+            bot.answer_callback_query(query.id).await?;
+            prompt(
+                &bot,
+                &sessions,
+                key,
+                session,
+                "Enter a reminder time, such as 3h, 8:30, or monday, 8:30:".into(),
+                Mode::NewTime {
+                    draft,
+                    choices: Vec::new(),
+                },
+            )
+            .await?;
+        }
+        (Mode::NewTime { draft, .. }, "new:no-reminder") => {
+            bot.answer_callback_query(query.id).await?;
+            create_task(&bot, &store, &sessions, key, session, draft, None).await?;
+        }
+        (Mode::TemplateHome, "tpl:add") => {
+            bot.answer_callback_query(query.id).await?;
+            prompt(
+                &bot,
+                &sessions,
+                key,
+                session,
+                "Enter a short name for the template:".into(),
+                Mode::TemplateNewName,
+            )
+            .await?;
+        }
+        (Mode::TemplateHome, "tpl:cancel") => {
+            bot.answer_callback_query(query.id).await?;
+            finish_session(&bot, &sessions, key, session).await?;
+        }
+        (Mode::TemplateHome, _) if data.starts_with("tpl:edit:") => {
+            let Some(id) = parse_id(data, "tpl:edit:") else {
                 answer_invalid(&bot, &query).await?;
                 return Ok(());
             };
+            bot.answer_callback_query(query.id).await?;
+            show_template_edit(&bot, &store, &sessions, key, session, id).await?;
+        }
+        (Mode::TemplateEdit { id }, "tpl:rename") => {
+            bot.answer_callback_query(query.id).await?;
+            prompt(
+                &bot,
+                &sessions,
+                key,
+                session,
+                "Enter the new short name:".into(),
+                Mode::TemplateRename { id },
+            )
+            .await?;
+        }
+        (Mode::TemplateEdit { id }, "tpl:description") => {
+            bot.answer_callback_query(query.id).await?;
+            prompt(
+                &bot,
+                &sessions,
+                key,
+                session,
+                "Enter the new description:".into(),
+                Mode::TemplateDescription { id },
+            )
+            .await?;
+        }
+        (Mode::TemplateEdit { id }, "tpl:add-time") => {
+            bot.answer_callback_query(query.id).await?;
+            prompt(
+                &bot,
+                &sessions,
+                key,
+                session,
+                "Enter a suggested reminder time, such as 3h or 8:30:".into(),
+                Mode::TemplateAddSuggestion { id },
+            )
+            .await?;
+        }
+        (Mode::TemplateEdit { id }, "tpl:default") => {
+            bot.answer_callback_query(query.id).await?;
+            show_template_default_menu(&bot, &store, &sessions, key, session, id).await?;
+        }
+        (Mode::TemplateEdit { id }, "tpl:delete") => {
             bot.answer_callback_query(query.id).await?;
             update_session(
                 &bot,
                 &sessions,
                 key,
                 session,
-                "Remove this preset? Existing running reminders will not be affected.".into(),
-                confirm_delete_keyboard(),
-                Mode::ManageDeleteConfirm { preset_id },
+                "Delete this template?".into(),
+                InlineKeyboardMarkup::new(vec![vec![
+                    button("Delete", "tpl:confirm-delete"),
+                    button("Keep", "tpl:keep-delete"),
+                ]]),
+                Mode::TemplateDeleteConfirm { id },
             )
             .await?;
         }
-        (Mode::ManageDeleteConfirm { preset_id }, "m:confirm-delete") => {
-            {
-                let mut db = store.lock().await;
-                db.chat_mut(chat_id).presets.retain(|p| p.id != preset_id);
-                db.save().await?;
-            }
-            bot.answer_callback_query(query.id.clone())
-                .text("Preset removed")
-                .await?;
-            show_manage_home(
-                &bot,
-                &store,
-                &sessions,
-                key,
-                session.owner,
-                session.message_id,
-            )
-            .await?;
-        }
-        (Mode::ManageDeleteConfirm { .. }, "m:keep-delete") => {
+        (Mode::TemplateEdit { .. }, "tpl:back") => {
             bot.answer_callback_query(query.id).await?;
-            show_manage_home(
-                &bot,
-                &store,
-                &sessions,
-                key,
-                session.owner,
-                session.message_id,
-            )
-            .await?;
+            show_template_home(&bot, &store, &sessions, key, session.owner, Some(session)).await?;
         }
-        (Mode::AddSpan { draft }, "m:add-span") => {
-            bot.answer_callback_query(query.id).await?;
-            send_force_reply_prompt(
-                &bot,
-                &sessions,
-                key,
-                session,
-                format!(
-                    "Send a duration (for example 15m, 2 hours, or 1 day).\nCurrent: {}",
-                    spans_text(&draft.spans)
-                ),
-                Mode::AddSpan { draft },
-            )
-            .await?;
-        }
-        (Mode::AddSpan { draft }, "m:finish-add") => {
-            {
-                let mut db = store.lock().await;
-                db.chat_mut(chat_id).presets.push(draft);
-                db.save().await?;
-            }
-            bot.answer_callback_query(query.id)
-                .text("Preset saved")
-                .await?;
-            show_manage_home(
-                &bot,
-                &store,
-                &sessions,
-                key,
-                session.owner,
-                session.message_id,
-            )
-            .await?;
-        }
-        (Mode::EditMenu { preset_id }, "m:rename") => {
-            bot.answer_callback_query(query.id).await?;
-            send_force_reply_prompt(
-                &bot,
-                &sessions,
-                key,
-                session,
-                "Reply to this message with the new preset name:".into(),
-                Mode::EditName { preset_id },
-            )
-            .await?;
-        }
-        (Mode::EditMenu { preset_id }, "m:description") => {
-            bot.answer_callback_query(query.id).await?;
-            send_force_reply_prompt(
-                &bot,
-                &sessions,
-                key,
-                session,
-                "Reply to this message with the new description (send /empty to clear it):".into(),
-                Mode::EditDescription { preset_id },
-            )
-            .await?;
-        }
-        (Mode::EditMenu { preset_id }, "m:edit-add-span") => {
-            bot.answer_callback_query(query.id).await?;
-            send_force_reply_prompt(
-                &bot,
-                &sessions,
-                key,
-                session,
-                "Reply to this message with a duration (for example 15m, 2 hours, or 1 day):"
-                    .into(),
-                Mode::EditAddSpan { preset_id },
-            )
-            .await?;
-        }
-        (Mode::EditMenu { .. }, "m:back") => {
-            bot.answer_callback_query(query.id).await?;
-            show_manage_home(
-                &bot,
-                &store,
-                &sessions,
-                key,
-                session.owner,
-                session.message_id,
-            )
-            .await?;
-        }
-        (Mode::EditMenu { preset_id }, _) if data.starts_with("m:rmspan:") => {
-            let Some((id, span)) = data
-                .strip_prefix("m:rmspan:")
-                .and_then(|value| value.split_once(':'))
-            else {
-                answer_invalid(&bot, &query).await?;
-                return Ok(());
-            };
-            let Some(span) = id
-                .parse::<u64>()
-                .ok()
-                .filter(|id| *id == preset_id)
-                .and_then(|_| span.parse::<u64>().ok())
+        (Mode::TemplateEdit { id }, _) if data.starts_with("tpl:remove-time:") => {
+            let Some(index) =
+                parse_id(data, "tpl:remove-time:").and_then(|n| usize::try_from(n).ok())
             else {
                 answer_invalid(&bot, &query).await?;
                 return Ok(());
             };
             {
                 let mut db = store.lock().await;
-                if let Some(preset) = db
-                    .chat_mut(chat_id)
-                    .presets
-                    .iter_mut()
-                    .find(|p| p.id == preset_id)
-                {
-                    preset.spans.retain(|existing| *existing != span);
+                let template = find_template_mut(db.chat_mut(chat_id), id)
+                    .context("template disappeared while removing a suggestion")?;
+                if index < template.reminder_suggestions.len() {
+                    template.reminder_suggestions.remove(index);
                 }
                 db.save().await?;
             }
-            bot.answer_callback_query(query.id)
-                .text("Time span removed")
-                .await?;
-            show_edit_menu(&bot, &store, &sessions, key, session, preset_id).await?;
-        }
-        (Mode::RemindPreset, _) if data.starts_with("r:preset:") => {
-            let Some(preset_id) = parse_id(data, "r:preset:") else {
-                answer_invalid(&bot, &query).await?;
-                return Ok(());
-            };
-            let chat = store.lock().await.chat(chat_id);
-            if !chat.presets.iter().any(|preset| preset.id == preset_id) {
-                bot.answer_callback_query(query.id)
-                    .text("That preset no longer exists")
-                    .await?;
-                return Ok(());
-            }
             bot.answer_callback_query(query.id).await?;
-            show_recipient_menu(&bot, &store, &sessions, key, session, preset_id, 0, chat_id)
-                .await?;
+            show_template_edit(&bot, &store, &sessions, key, session, id).await?;
         }
-        (
-            Mode::RemindRecipient {
-                preset_id,
-                offset: current_offset,
-            },
-            _,
-        ) if data.starts_with("r:page:") => {
-            let Some(offset) =
-                parse_id(data, "r:page:").and_then(|offset| usize::try_from(offset).ok())
-            else {
-                answer_invalid(&bot, &query).await?;
-                return Ok(());
-            };
-            if offset != current_offset.saturating_sub(PARTICIPANTS_PER_PAGE)
-                && offset != current_offset.saturating_add(PARTICIPANTS_PER_PAGE)
+        (Mode::TemplateDeleteConfirm { id }, "tpl:confirm-delete") => {
             {
-                answer_invalid(&bot, &query).await?;
-                return Ok(());
+                let mut db = store.lock().await;
+                db.chat_mut(chat_id)
+                    .templates
+                    .retain(|template| template.id != id);
+                db.save().await?;
+            }
+            bot.answer_callback_query(query.id)
+                .text("Template deleted")
+                .await?;
+            show_template_home(&bot, &store, &sessions, key, session.owner, Some(session)).await?;
+        }
+        (Mode::TemplateDeleteConfirm { id }, "tpl:keep-delete") => {
+            bot.answer_callback_query(query.id).await?;
+            show_template_edit(&bot, &store, &sessions, key, session, id).await?;
+        }
+        (Mode::TemplateDefaultAssignee { id }, "tpl:no-default") => {
+            {
+                let mut db = store.lock().await;
+                find_template_mut(db.chat_mut(chat_id), id)
+                    .context("template disappeared while changing default assignee")?
+                    .default_assignee = None;
+                db.save().await?;
             }
             bot.answer_callback_query(query.id).await?;
-            show_recipient_menu(
-                &bot, &store, &sessions, key, session, preset_id, offset, chat_id,
-            )
-            .await?;
+            show_template_edit(&bot, &store, &sessions, key, session, id).await?;
         }
-        (Mode::RemindRecipient { preset_id, .. }, "r:target:all") => {
-            bot.answer_callback_query(query.id).await?;
-            show_span_menu(
-                &bot,
-                &store,
-                &sessions,
-                key,
-                session,
-                preset_id,
-                Recipient::Everyone,
-                chat_id,
-            )
-            .await?;
-        }
-        (Mode::RemindRecipient { preset_id, .. }, _) if data.starts_with("r:target:user:") => {
-            let Some(user_id) = parse_id(data, "r:target:user:") else {
+        (Mode::TemplateDefaultAssignee { id }, _) if data.starts_with("tpl:user:") => {
+            let Some(user_id) = parse_id(data, "tpl:user:") else {
                 answer_invalid(&bot, &query).await?;
                 return Ok(());
             };
-            let chat = store.lock().await.chat(chat_id);
-            let Some(participant) = chat.participants.iter().find(|p| p.id == user_id) else {
+            let participant = store
+                .lock()
+                .await
+                .chat(chat_id)
+                .participants
+                .into_iter()
+                .find(|participant| participant.id == user_id);
+            let Some(participant) = participant else {
                 bot.answer_callback_query(query.id)
                     .text("That person is no longer available")
                     .await?;
                 return Ok(());
             };
-            let recipient = Recipient::User {
-                id: participant.id,
-                name: participant.name.clone(),
-            };
+            {
+                let mut db = store.lock().await;
+                find_template_mut(db.chat_mut(chat_id), id)
+                    .context("template disappeared while changing default assignee")?
+                    .default_assignee = Some(Assignee::User {
+                    id: participant.id,
+                    name: participant.name,
+                });
+                db.save().await?;
+            }
             bot.answer_callback_query(query.id).await?;
-            show_span_menu(
-                &bot, &store, &sessions, key, session, preset_id, recipient, chat_id,
-            )
-            .await?;
+            show_template_edit(&bot, &store, &sessions, key, session, id).await?;
         }
-        (
-            Mode::RemindSpan {
-                preset_id,
-                recipient,
-            },
-            "r:custom",
-        ) => {
+        (Mode::TemplateDefaultAssignee { id }, "tpl:back") => {
             bot.answer_callback_query(query.id).await?;
-            send_force_reply_prompt(
+            show_template_edit(&bot, &store, &sessions, key, session, id).await?;
+        }
+        (Mode::ManageHome, "mg:add-reminder") => {
+            bot.answer_callback_query(query.id).await?;
+            prompt(
                 &bot,
                 &sessions,
                 key,
                 session,
-                "Reply to this message with a custom duration, such as 15m, 2 hours, or 1 day:"
-                    .into(),
-                Mode::RemindCustom {
-                    preset_id,
-                    recipient,
+                "Enter a predefined rescheduling time:".into(),
+                Mode::ManageAddReschedule,
+            )
+            .await?;
+        }
+        (Mode::ManageHome, "mg:remove-reminder") => {
+            bot.answer_callback_query(query.id).await?;
+            show_remove_reschedule(&bot, &store, &sessions, key, session).await?;
+        }
+        (Mode::ManageHome, "mg:add-silent") => {
+            bot.answer_callback_query(query.id).await?;
+            prompt(
+                &bot,
+                &sessions,
+                key,
+                session,
+                "Enter the start of the silent time span:".into(),
+                Mode::ManageSilentFrom,
+            )
+            .await?;
+        }
+        (Mode::ManageHome, "mg:remove-silent") => {
+            bot.answer_callback_query(query.id).await?;
+            show_remove_silent(&bot, &store, &sessions, key, session).await?;
+        }
+        (Mode::ManageHome, "mg:timezone") => {
+            bot.answer_callback_query(query.id).await?;
+            prompt(
+                &bot,
+                &sessions,
+                key,
+                session,
+                "Enter an IANA time zone, such as Europe/London or UTC:".into(),
+                Mode::ManageTimeZone,
+            )
+            .await?;
+        }
+        (Mode::ManageHome, "mg:cleanup") => {
+            bot.answer_callback_query(query.id).await?;
+            prompt(
+                &bot,
+                &sessions,
+                key,
+                session,
+                "Enter the local cleanup time, such as 00:00:".into(),
+                Mode::ManageCleanupTime,
+            )
+            .await?;
+        }
+        (Mode::ManageHome, "mg:close") => {
+            bot.answer_callback_query(query.id).await?;
+            finish_session(&bot, &sessions, key, session).await?;
+        }
+        (Mode::ManageRemoveReschedule, _) if data.starts_with("mg:rr:") => {
+            let Some(index) = parse_id(data, "mg:rr:").and_then(|n| usize::try_from(n).ok()) else {
+                answer_invalid(&bot, &query).await?;
+                return Ok(());
+            };
+            {
+                let mut db = store.lock().await;
+                let values = &mut db.settings_mut(query.from.id.0).reschedule_presets;
+                if index < values.len() {
+                    values.remove(index);
+                }
+                db.save().await?;
+            }
+            bot.answer_callback_query(query.id).await?;
+            show_remove_reschedule(&bot, &store, &sessions, key, session).await?;
+        }
+        (Mode::ManageRemoveReschedule, "mg:back") => {
+            bot.answer_callback_query(query.id).await?;
+            show_manage_home(&bot, &store, &sessions, key, query.from.id, Some(session)).await?;
+        }
+        (Mode::ManageRemoveSilent, _) if data.starts_with("mg:rs:") => {
+            let Some(index) = parse_id(data, "mg:rs:").and_then(|n| usize::try_from(n).ok()) else {
+                answer_invalid(&bot, &query).await?;
+                return Ok(());
+            };
+            {
+                let mut db = store.lock().await;
+                let values = &mut db.settings_mut(query.from.id.0).silent_spans;
+                if index < values.len() {
+                    values.remove(index);
+                }
+                db.save().await?;
+            }
+            bot.answer_callback_query(query.id).await?;
+            show_remove_silent(&bot, &store, &sessions, key, session).await?;
+        }
+        (Mode::ManageRemoveSilent, "mg:back") => {
+            bot.answer_callback_query(query.id).await?;
+            show_manage_home(&bot, &store, &sessions, key, query.from.id, Some(session)).await?;
+        }
+        (Mode::TaskList, "tasks:close") => {
+            bot.answer_callback_query(query.id).await?;
+            finish_session(&bot, &sessions, key, session).await?;
+        }
+        (Mode::TaskList, "tasks:reschedule") => {
+            bot.answer_callback_query(query.id).await?;
+            start_reschedule_with_session(&bot, &store, &sessions, key, session).await?;
+        }
+        (Mode::TaskList | Mode::RescheduleSelection, _) if data.starts_with("rs:select:") => {
+            let Some((origin, task_id)) = parse_origin_task(data, "rs:select:") else {
+                answer_invalid(&bot, &query).await?;
+                return Ok(());
+            };
+            bot.answer_callback_query(query.id).await?;
+            show_snooze_menu(
+                &bot,
+                &store,
+                &sessions,
+                key,
+                query.from.id,
+                origin,
+                task_id,
+                true,
+                message_id,
+                chat_id,
+            )
+            .await?;
+        }
+        (Mode::RescheduleSelection, "rs:cancel") => {
+            bot.answer_callback_query(query.id).await?;
+            finish_session(&bot, &sessions, key, session).await?;
+        }
+        (
+            Mode::SnoozeSelect {
+                origin_chat_id,
+                task_id,
+                return_to_tasks,
+            },
+            "snz:custom",
+        ) => {
+            bot.answer_callback_query(query.id).await?;
+            prompt(
+                &bot,
+                &sessions,
+                key,
+                session,
+                "Enter a time to snooze, such as 3h or tomorrow's time:".into(),
+                Mode::SnoozeCustom {
+                    origin_chat_id,
+                    task_id,
+                    return_to_tasks,
                 },
             )
             .await?;
         }
         (
-            Mode::RemindSpan {
-                preset_id,
-                recipient,
+            Mode::SnoozeSelect {
+                return_to_tasks: true,
+                ..
             },
-            _,
-        ) if data.starts_with("r:span:") => {
-            let Some(seconds) = parse_id(data, "r:span:") else {
-                answer_invalid(&bot, &query).await?;
-                return Ok(());
-            };
-            create_reminder(
-                &bot, &store, &sessions, key, session, chat_id, preset_id, recipient, seconds,
+            "snz:cancel",
+        ) => {
+            bot.answer_callback_query(query.id).await?;
+            show_task_list(
+                &bot,
+                &store,
+                &sessions,
+                chat_id,
+                query.from.id,
+                Some(message_id),
             )
             .await?;
-            bot.answer_callback_query(query.id).await?;
         }
-        (Mode::CancelSelection, _) if data.starts_with("c:cancel:") => {
-            let Some(reminder_id) = parse_id(data, "c:cancel:") else {
+        (Mode::SnoozeSelect { .. }, "snz:cancel") => {
+            bot.answer_callback_query(query.id).await?;
+            finish_session(&bot, &sessions, key, session).await?;
+        }
+        (
+            Mode::SnoozeSelect {
+                origin_chat_id,
+                task_id,
+                return_to_tasks,
+            },
+            _,
+        ) if data.starts_with("snz:preset:") => {
+            let Some(index) = parse_id(data, "snz:preset:").and_then(|n| usize::try_from(n).ok())
+            else {
                 answer_invalid(&bot, &query).await?;
                 return Ok(());
             };
-            let removed = {
+            let spec = store
+                .lock()
+                .await
+                .settings(query.from.id.0)
+                .reschedule_presets
+                .get(index)
+                .cloned();
+            let Some(spec) = spec else {
+                answer_invalid(&bot, &query).await?;
+                return Ok(());
+            };
+            bot.answer_callback_query(query.id).await?;
+            reschedule_task(
+                &bot,
+                &store,
+                &sessions,
+                key,
+                session,
+                origin_chat_id,
+                task_id,
+                query.from.id,
+                &spec,
+                return_to_tasks,
+            )
+            .await?;
+        }
+        (Mode::ReoccurHome, "rec:add") => {
+            bot.answer_callback_query(query.id).await?;
+            prompt(
+                &bot,
+                &sessions,
+                key,
+                session,
+                "Enter a short name for the recurring task:".into(),
+                Mode::ReoccurName,
+            )
+            .await?;
+        }
+        (Mode::ReoccurHome, "rec:close") => {
+            bot.answer_callback_query(query.id).await?;
+            finish_session(&bot, &sessions, key, session).await?;
+        }
+        (Mode::ReoccurHome, _) if data.starts_with("rec:edit:") => {
+            let Some(id) = parse_id(data, "rec:edit:") else {
+                answer_invalid(&bot, &query).await?;
+                return Ok(());
+            };
+            bot.answer_callback_query(query.id).await?;
+            show_recurring_edit(&bot, &store, &sessions, key, session, id).await?;
+        }
+        (Mode::ReoccurAssignee { mut draft }, "rec:assign:everyone") => {
+            draft.assignee = Some(Assignee::Everyone);
+            bot.answer_callback_query(query.id).await?;
+            create_recurring_definition(&bot, &store, &sessions, key, session, draft).await?;
+        }
+        (Mode::ReoccurAssignee { mut draft }, _) if data.starts_with("rec:assign:user:") => {
+            let Some(user_id) = parse_id(data, "rec:assign:user:") else {
+                answer_invalid(&bot, &query).await?;
+                return Ok(());
+            };
+            let participant = store
+                .lock()
+                .await
+                .chat(chat_id)
+                .participants
+                .into_iter()
+                .find(|participant| participant.id == user_id);
+            let Some(participant) = participant else {
+                bot.answer_callback_query(query.id)
+                    .text("That person is no longer available")
+                    .await?;
+                return Ok(());
+            };
+            draft.assignee = Some(Assignee::User {
+                id: participant.id,
+                name: participant.name,
+            });
+            bot.answer_callback_query(query.id).await?;
+            create_recurring_definition(&bot, &store, &sessions, key, session, draft).await?;
+        }
+        (Mode::ReoccurAssignee { .. }, "rec:cancel") => {
+            bot.answer_callback_query(query.id).await?;
+            finish_session(&bot, &sessions, key, session).await?;
+        }
+        (Mode::ReoccurEdit { id }, "rec:rename") => {
+            bot.answer_callback_query(query.id).await?;
+            prompt(
+                &bot,
+                &sessions,
+                key,
+                session,
+                "Enter a new short name:".into(),
+                Mode::ReoccurRename { id },
+            )
+            .await?;
+        }
+        (Mode::ReoccurEdit { id }, "rec:description") => {
+            bot.answer_callback_query(query.id).await?;
+            prompt(
+                &bot,
+                &sessions,
+                key,
+                session,
+                "Enter a new description:".into(),
+                Mode::ReoccurEditDescription { id },
+            )
+            .await?;
+        }
+        (Mode::ReoccurEdit { id }, "rec:time") => {
+            bot.answer_callback_query(query.id).await?;
+            prompt(
+                &bot,
+                &sessions,
+                key,
+                session,
+                "Enter a recurring time specification:".into(),
+                Mode::ReoccurEditTime { id },
+            )
+            .await?;
+        }
+        (Mode::ReoccurEdit { id }, "rec:assignee") => {
+            bot.answer_callback_query(query.id).await?;
+            show_recurring_assignee_menu(&bot, &store, &sessions, key, session, id).await?;
+        }
+        (Mode::ReoccurEdit { .. } | Mode::ReoccurEditAssignee { .. }, "rec:back") => {
+            bot.answer_callback_query(query.id).await?;
+            show_recurring_home(&bot, &store, &sessions, key, session.owner, Some(session)).await?;
+        }
+        (Mode::ReoccurEditAssignee { id }, "rec:no-assignee") => {
+            let owner = session.owner;
+            {
                 let mut db = store.lock().await;
-                let chat = db.chat_mut(chat_id);
-                let before = chat.reminders.len();
-                chat.reminders.retain(|reminder| reminder.id != reminder_id);
-                let removed = chat.reminders.len() != before;
-                if removed {
-                    db.save().await?;
-                }
-                removed
+                find_recurring_mut(db.chat_mut(chat_id), id)
+                    .context("recurring task disappeared while changing assignee")?
+                    .assignee = Assignee::User {
+                    id: owner.0,
+                    name: "you".into(),
+                };
+                db.save().await?;
+            }
+            bot.answer_callback_query(query.id).await?;
+            show_recurring_edit(&bot, &store, &sessions, key, session, id).await?;
+        }
+        (Mode::ReoccurEditAssignee { id }, "rec:assign:everyone") => {
+            {
+                let mut db = store.lock().await;
+                find_recurring_mut(db.chat_mut(chat_id), id)
+                    .context("recurring task disappeared while changing assignee")?
+                    .assignee = Assignee::Everyone;
+                db.save().await?;
+            }
+            bot.answer_callback_query(query.id).await?;
+            show_recurring_edit(&bot, &store, &sessions, key, session, id).await?;
+        }
+        (Mode::ReoccurEditAssignee { id }, _) if data.starts_with("rec:assign:user:") => {
+            let Some(user_id) = parse_id(data, "rec:assign:user:") else {
+                answer_invalid(&bot, &query).await?;
+                return Ok(());
             };
-            bot.answer_callback_query(query.id)
-                .text(if removed {
-                    "Reminder cancelled"
-                } else {
-                    "Reminder already finished"
-                })
-                .await?;
-            let message = if removed {
-                "Reminder cancelled."
-            } else {
-                "That reminder is no longer active."
+            let participant = store
+                .lock()
+                .await
+                .chat(chat_id)
+                .participants
+                .into_iter()
+                .find(|participant| participant.id == user_id);
+            let Some(participant) = participant else {
+                bot.answer_callback_query(query.id)
+                    .text("That person is no longer available")
+                    .await?;
+                return Ok(());
             };
-            finish_with_text(&bot, &sessions, key, session, message).await?;
+            {
+                let mut db = store.lock().await;
+                find_recurring_mut(db.chat_mut(chat_id), id)
+                    .context("recurring task disappeared while changing assignee")?
+                    .assignee = Assignee::User {
+                    id: participant.id,
+                    name: participant.name,
+                };
+                db.save().await?;
+            }
+            bot.answer_callback_query(query.id).await?;
+            show_recurring_edit(&bot, &store, &sessions, key, session, id).await?;
         }
         _ => answer_invalid(&bot, &query).await?,
     }
     Ok(())
 }
 
-async fn start_remind(
+async fn start_new(
     bot: &Bot,
-    store: &SharedStore,
     sessions: &SharedSessions,
     chat_id: ChatId,
     user_id: UserId,
 ) -> Result<()> {
-    let chat = store.lock().await.chat(chat_id);
-    if chat.presets.is_empty() {
-        bot.send_message(
-            chat_id,
-            "No reminder presets are set up yet. Use /manage to add one.",
-        )
-        .await?;
-        return Ok(());
-    }
-    let mut rows = chat
-        .presets
-        .iter()
-        .map(|preset| {
-            vec![button(
-                shorten(&preset.name, 60),
-                format!("r:preset:{}", preset.id),
-            )]
-        })
-        .collect::<Vec<_>>();
-    rows.push(vec![button("Cancel", "r:cancel")]);
+    let markup = InlineKeyboardMarkup::new(vec![
+        vec![
+            button("From template · reminder", "new:template:yes"),
+            button("From template · no reminder", "new:template:no"),
+        ],
+        vec![
+            button("Direct task · reminder", "new:direct:yes"),
+            button("Direct task · no reminder", "new:direct:no"),
+        ],
+        vec![button("Cancel", "new:cancel")],
+    ]);
     let sent = bot
-        .send_message(chat_id, "Choose the reminder to schedule:")
-        .reply_markup(InlineKeyboardMarkup::new(rows))
+        .send_message(chat_id, "Choose how to create the task:")
+        .reply_markup(markup)
         .await?;
     insert_session(
         sessions,
         session_key(chat_id, user_id),
         user_id,
         sent.id,
-        Mode::RemindPreset,
+        Mode::NewStart,
     )
     .await;
     Ok(())
 }
 
-async fn start_manage(
+async fn show_new_templates(
+    bot: &Bot,
+    store: &SharedStore,
+    sessions: &SharedSessions,
+    key: SessionKey,
+    session: Session,
+    with_reminder: bool,
+) -> Result<()> {
+    let templates = store.lock().await.chat(ChatId(key.0)).templates;
+    if templates.is_empty() {
+        bot.send_message(
+            ChatId(key.0),
+            "No templates are available. Choose Direct task from /new.",
+        )
+        .await?;
+        finish_session(bot, sessions, key, session).await?;
+        return Ok(());
+    }
+    let mut rows = templates
+        .iter()
+        .map(|template| {
+            let reminder_icon = if template.reminder_suggestions.is_empty() {
+                ""
+            } else {
+                " ⏰"
+            };
+            let user_icon = if template.default_assignee.is_some() {
+                " 👤"
+            } else {
+                ""
+            };
+            vec![button(
+                shorten(
+                    &format!("{}{}{}", template.name, reminder_icon, user_icon),
+                    60,
+                ),
+                format!("new:tpl:{}", template.id),
+            )]
+        })
+        .collect::<Vec<_>>();
+    rows.push(vec![button("Cancel", "new:cancel")]);
+    update_session(
+        bot,
+        sessions,
+        key,
+        session,
+        "Choose a task template:".into(),
+        InlineKeyboardMarkup::new(rows),
+        Mode::NewTemplates { with_reminder },
+    )
+    .await
+}
+
+async fn continue_task_creation(
+    bot: &Bot,
+    store: &SharedStore,
+    sessions: &SharedSessions,
+    key: SessionKey,
+    session: Session,
+    mut draft: TaskDraft,
+    with_reminder: bool,
+) -> Result<()> {
+    let chat_id = ChatId(key.0);
+    if chat_id.0 > 0 {
+        draft.assignee = Some(Assignee::User {
+            id: session.owner.0,
+            name: "you".into(),
+        });
+    } else if draft.assignee.is_none() {
+        show_assignee_menu(bot, store, sessions, key, session, draft, with_reminder).await?;
+        return Ok(());
+    }
+    after_task_assignee(bot, store, sessions, key, session, draft, with_reminder).await
+}
+
+async fn show_assignee_menu(
+    bot: &Bot,
+    store: &SharedStore,
+    sessions: &SharedSessions,
+    key: SessionKey,
+    session: Session,
+    draft: TaskDraft,
+    with_reminder: bool,
+) -> Result<()> {
+    let participants = store.lock().await.chat(ChatId(key.0)).participants;
+    let mut rows = vec![vec![button(
+        "Everyone in this group",
+        "new:assign:everyone",
+    )]];
+    for participant in participants {
+        rows.push(vec![button(
+            shorten(&participant_label(&participant), 60),
+            format!("new:assign:user:{}", participant.id),
+        )]);
+    }
+    rows.push(vec![button("Cancel", "new:cancel")]);
+    update_session(
+        bot,
+        sessions,
+        key,
+        session,
+        "Choose who is responsible for this task:".into(),
+        InlineKeyboardMarkup::new(rows),
+        Mode::NewAssign {
+            draft,
+            with_reminder,
+        },
+    )
+    .await
+}
+
+async fn after_task_assignee(
+    bot: &Bot,
+    store: &SharedStore,
+    sessions: &SharedSessions,
+    key: SessionKey,
+    session: Session,
+    draft: TaskDraft,
+    with_reminder: bool,
+) -> Result<()> {
+    if !with_reminder {
+        create_task(bot, store, sessions, key, session, draft, None).await
+    } else {
+        let suggestions = draft.reminder_suggestions.clone();
+        if suggestions.is_empty() {
+            prompt(
+                bot,
+                sessions,
+                key,
+                session,
+                "Enter a reminder time, such as 3h, 8:30, or monday, 8:30:".into(),
+                Mode::NewTime {
+                    draft,
+                    choices: Vec::new(),
+                },
+            )
+            .await
+        } else {
+            let mut rows = suggestions
+                .iter()
+                .enumerate()
+                .map(|(index, suggestion)| {
+                    vec![button(suggestion.clone(), format!("new:time:{index}"))]
+                })
+                .collect::<Vec<_>>();
+            rows.push(vec![button("Enter a different time", "new:custom")]);
+            rows.push(vec![button("Cancel", "new:cancel")]);
+            update_session(
+                bot,
+                sessions,
+                key,
+                session,
+                "Choose a suggested reminder time or enter another:".into(),
+                InlineKeyboardMarkup::new(rows),
+                Mode::NewTime {
+                    draft,
+                    choices: suggestions,
+                },
+            )
+            .await
+        }
+    }
+}
+
+async fn create_task(
+    bot: &Bot,
+    store: &SharedStore,
+    sessions: &SharedSessions,
+    key: SessionKey,
+    session: Session,
+    draft: TaskDraft,
+    reminder_spec: Option<&str>,
+) -> Result<()> {
+    let chat_id = ChatId(key.0);
+    let settings = store.lock().await.settings(draft.creator_id);
+    let zone = time::parse_zone(&settings.time_zone)?;
+    let reminder = match reminder_spec {
+        Some(spec) => {
+            let parsed = time::TimeSpec::parse(spec)?;
+            let due_at = parsed.resolve(unix_now(), zone)?;
+            Some(Reminder {
+                due_at,
+                local_spec: spec.trim().to_ascii_lowercase(),
+                time_zone: zone.name().to_string(),
+                next_notification_at: Some(due_at),
+                sent_count: 0,
+                delivery_failed: false,
+                notifications: Vec::new(),
+            })
+        }
+        None => None,
+    };
+    let assignee = draft.assignee.context("task assignee was not selected")?;
+    let task_id = {
+        let mut db = store.lock().await;
+        let chat = db.chat_mut(chat_id);
+        let id = chat
+            .tasks
+            .iter()
+            .map(|task| task.id)
+            .max()
+            .unwrap_or(0)
+            .max(chat.next_task_id)
+            .checked_add(1)
+            .context("task id space exhausted")?;
+        chat.next_task_id = id;
+        chat.tasks.push(Task {
+            id,
+            origin_chat_id: chat_id.0,
+            creator_id: draft.creator_id,
+            assignee: assignee.clone(),
+            description: draft.description.clone(),
+            display_name: draft.display_name.clone(),
+            status: TaskStatus::Open,
+            created_at: unix_now(),
+            completed_at: None,
+            time_zone: zone.name().to_string(),
+            reminder: reminder.clone(),
+            recurring_id: None,
+            occurrence_key: None,
+        });
+        db.save().await?;
+        id
+    };
+    let mut summary = format!(
+        "Task #{} created: {}",
+        task_id,
+        task_title(draft.display_name.as_deref(), &draft.description)
+    );
+    if let Some(reminder) = reminder {
+        let local_due = time::format_local(reminder.due_at, zone)?;
+        summary.push_str(&format!(
+            "\n⏰ {} ({})",
+            local_due,
+            remaining(reminder.due_at.saturating_sub(unix_now()))
+        ));
+    }
+    summary.push_str(&format!("\nAssigned to {}.", assignee_label(&assignee)));
+    finish_with_text(bot, sessions, key, session, &summary).await
+}
+
+async fn start_template_menu(
     bot: &Bot,
     store: &SharedStore,
     sessions: &SharedSessions,
     chat_id: ChatId,
     user_id: UserId,
 ) -> Result<()> {
-    let sent = bot.send_message(chat_id, "Reminder presets:").await?;
-    show_manage_home(
+    show_template_home(
         bot,
         store,
         sessions,
         session_key(chat_id, user_id),
         user_id,
-        sent.id,
+        None,
     )
     .await
 }
 
-async fn start_cancel(
+async fn show_template_home(
     bot: &Bot,
     store: &SharedStore,
     sessions: &SharedSessions,
-    chat_id: ChatId,
-    user_id: UserId,
+    key: SessionKey,
+    owner: UserId,
+    session: Option<Session>,
 ) -> Result<()> {
-    let chat = store.lock().await.chat(chat_id);
-    if chat.reminders.is_empty() {
-        bot.send_message(chat_id, "There are no active reminders to cancel.")
-            .await?;
-        return Ok(());
+    let chat = store.lock().await.chat(ChatId(key.0));
+    let mut rows = vec![vec![button("Add template", "tpl:add")]];
+    for template in &chat.templates {
+        let mut label = template.name.clone();
+        if !template.reminder_suggestions.is_empty() {
+            label.push_str(" ⏰");
+        }
+        if template.default_assignee.is_some() {
+            label.push_str(" 👤");
+        }
+        rows.push(vec![button(
+            shorten(&label, 60),
+            format!("tpl:edit:{}", template.id),
+        )]);
     }
-    let keyboard = cancel_keyboard(&chat);
-    let sent = bot
-        .send_message(chat_id, "Choose a running reminder to cancel:")
-        .reply_markup(keyboard)
-        .await?;
-    insert_session(
+    rows.push(vec![button("Cancel", "tpl:cancel")]);
+    let text = if chat.templates.is_empty() {
+        "No templates yet. Add one to make it available in /new.".into()
+    } else {
+        format!(
+            "Templates:\n{}",
+            chat.templates
+                .iter()
+                .map(|template| format!("• {}", template.name))
+                .collect::<Vec<_>>()
+                .join("\n")
+        )
+    };
+    render_or_send(
+        bot,
         sessions,
-        session_key(chat_id, user_id),
-        user_id,
-        sent.id,
-        Mode::CancelSelection,
+        key,
+        owner,
+        session,
+        text,
+        InlineKeyboardMarkup::new(rows),
+        Mode::TemplateHome,
     )
-    .await;
-    Ok(())
+    .await
 }
 
-async fn show_active(bot: &Bot, store: &SharedStore, chat_id: ChatId) -> Result<()> {
-    let chat = store.lock().await.chat(chat_id);
-    if chat.reminders.is_empty() {
-        bot.send_message(chat_id, "There are no active reminders.")
-            .await?;
-        return Ok(());
+async fn show_template_edit(
+    bot: &Bot,
+    store: &SharedStore,
+    sessions: &SharedSessions,
+    key: SessionKey,
+    session: Session,
+    id: u64,
+) -> Result<()> {
+    let template = store
+        .lock()
+        .await
+        .chat(ChatId(key.0))
+        .templates
+        .into_iter()
+        .find(|template| template.id == id);
+    let Some(template) = template else {
+        return finish_with_text(
+            bot,
+            sessions,
+            key,
+            session,
+            "That template no longer exists.",
+        )
+        .await;
+    };
+    let mut rows = vec![
+        vec![button("Change short name", "tpl:rename")],
+        vec![button("Change description", "tpl:description")],
+        vec![button("Add reminder suggestion", "tpl:add-time")],
+    ];
+    for (index, suggestion) in template.reminder_suggestions.iter().enumerate() {
+        rows.push(vec![button(
+            format!("Remove {suggestion}"),
+            format!("tpl:remove-time:{index}"),
+        )]);
     }
-    let now = unix_now();
-    let lines = chat
-        .reminders
+    rows.push(vec![button("Default assignee", "tpl:default")]);
+    rows.push(vec![button("Delete template", "tpl:delete")]);
+    rows.push(vec![button("Back", "tpl:back")]);
+    let default = template
+        .default_assignee
+        .as_ref()
+        .map(assignee_label)
+        .unwrap_or_else(|| "none".into());
+    update_session(
+        bot,
+        sessions,
+        key,
+        session,
+        format!(
+            "Editing {}\n\n{}\n\nReminder suggestions: {}\nDefault assignee: {}",
+            template.name,
+            template.description,
+            template
+                .reminder_suggestions
+                .iter()
+                .map(|s| s.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
+                .if_empty("none"),
+            default
+        ),
+        InlineKeyboardMarkup::new(rows),
+        Mode::TemplateEdit { id },
+    )
+    .await
+}
+
+async fn show_template_default_menu(
+    bot: &Bot,
+    store: &SharedStore,
+    sessions: &SharedSessions,
+    key: SessionKey,
+    session: Session,
+    id: u64,
+) -> Result<()> {
+    let mut rows = Vec::new();
+    for participant in store.lock().await.chat(ChatId(key.0)).participants {
+        rows.push(vec![button(
+            participant_label(&participant),
+            format!("tpl:user:{}", participant.id),
+        )]);
+    }
+    rows.push(vec![button("No predefined user", "tpl:no-default")]);
+    rows.push(vec![button("Back", "tpl:back")]);
+    update_session(
+        bot,
+        sessions,
+        key,
+        session,
+        "Choose the default assignee:".into(),
+        InlineKeyboardMarkup::new(rows),
+        Mode::TemplateDefaultAssignee { id },
+    )
+    .await
+}
+
+async fn create_template(
+    store: &SharedStore,
+    chat_id: ChatId,
+    name: String,
+    description: String,
+) -> Result<u64> {
+    let mut db = store.lock().await;
+    let chat = db.chat_mut(chat_id);
+    let id = chat
+        .templates
         .iter()
-        .map(|reminder| {
-            let recipient = recipient_label(&reminder.recipient);
-            let expiry = if reminder.due_at <= now {
-                format!("expired at {}", utc_timestamp(reminder.due_at))
-            } else {
-                format!(
-                    "expires in {} ({})",
-                    relative_time(reminder.due_at - now),
-                    utc_timestamp(reminder.due_at)
-                )
-            };
-            let delivery = if reminder.delivery_failed {
-                "; private delivery failed; target must start the bot".to_string()
-            } else if reminder.sent_count > 0 {
-                format!(
-                    "; notified {} time(s), {}",
-                    reminder.sent_count,
-                    if reminder.next_notification_at.is_some() {
-                        "awaiting acknowledgment"
-                    } else {
-                        "retry limit reached"
-                    }
-                )
-            } else {
-                String::new()
-            };
-            format!(
-                "• {} — {} — {}{}",
-                reminder.preset_name, recipient, expiry, delivery
-            )
-        })
-        .collect::<Vec<_>>();
-    let mut text = "Active reminders:".to_string();
-    for line in lines {
-        if text.chars().count() + line.chars().count() + 1 > 3_500 {
-            bot.send_message(chat_id, text).await?;
-            text = "Active reminders (continued):".into();
-        }
-        text.push('\n');
-        text.push_str(&line);
-    }
-    bot.send_message(chat_id, text).await?;
-    Ok(())
+        .map(|template| template.id)
+        .max()
+        .unwrap_or(0)
+        .max(chat.next_template_id)
+        .checked_add(1)
+        .context("template id space exhausted")?;
+    chat.next_template_id = id;
+    chat.templates.push(Template {
+        id,
+        name,
+        description,
+        reminder_suggestions: Vec::new(),
+        default_assignee: None,
+    });
+    db.save().await?;
+    Ok(id)
+}
+
+fn find_template_mut(chat: &mut ChatData, id: u64) -> Option<&mut Template> {
+    chat.templates.iter_mut().find(|template| template.id == id)
 }
 
 async fn show_manage_home(
@@ -919,371 +1992,501 @@ async fn show_manage_home(
     sessions: &SharedSessions,
     key: SessionKey,
     owner: UserId,
-    message_id: teloxide::types::MessageId,
+    session: Option<Session>,
 ) -> Result<()> {
-    let chat_id = ChatId(key.0);
-    let chat = store.lock().await.chat(chat_id);
-    let mut rows = vec![vec![button("Add reminder preset", "m:add")]];
-    for preset in &chat.presets {
-        rows.push(vec![
-            button(shorten(&preset.name, 48), format!("m:edit:{}", preset.id)),
-            button("Remove", format!("m:delete:{}", preset.id)),
-        ]);
-    }
-    rows.push(vec![button("Done", "m:done")]);
-    let description = if chat.presets.is_empty() {
-        "No presets yet. Add one to make it available in /remind.".to_string()
-    } else {
-        format!(
-            "Manage reminder presets:\n{}",
-            chat.presets
-                .iter()
-                .map(|preset| format!(
-                    "• {} — {}",
-                    preset.name,
-                    if preset.spans.is_empty() {
-                        "custom times only".to_string()
-                    } else {
-                        spans_text(&preset.spans)
-                    }
-                ))
-                .collect::<Vec<_>>()
-                .join("\n")
-        )
+    let settings = store.lock().await.settings(owner.0);
+    let text = format!(
+        "Your settings\nTime zone: {}\nCleanup time: {}\nReschedule times: {}\nSilent spans: {}",
+        settings.time_zone,
+        settings.cleanup_time,
+        settings.reschedule_presets.join(", ").if_empty("none"),
+        settings
+            .silent_spans
+            .iter()
+            .map(|span| format!("{} - {}", span.from, span.until))
+            .collect::<Vec<_>>()
+            .join("\n")
+            .if_empty("none")
+    );
+    let markup = InlineKeyboardMarkup::new(vec![
+        vec![button("Add rescheduling time", "mg:add-reminder")],
+        vec![button("Remove rescheduling time", "mg:remove-reminder")],
+        vec![button("Add silent time span", "mg:add-silent")],
+        vec![button("Remove silent time span", "mg:remove-silent")],
+        vec![button("Set time zone", "mg:timezone")],
+        vec![button("Set cleanup time", "mg:cleanup")],
+        vec![button("Done", "mg:close")],
+    ]);
+    render_or_send(
+        bot,
+        sessions,
+        key,
+        owner,
+        session,
+        text,
+        markup,
+        Mode::ManageHome,
+    )
+    .await
+}
+
+async fn show_remove_reschedule(
+    bot: &Bot,
+    store: &SharedStore,
+    sessions: &SharedSessions,
+    key: SessionKey,
+    session: Session,
+) -> Result<()> {
+    let settings = store.lock().await.settings(session.owner.0);
+    let mut rows = settings
+        .reschedule_presets
+        .iter()
+        .enumerate()
+        .map(|(index, value)| vec![button(format!("Remove {value}"), format!("mg:rr:{index}"))])
+        .collect::<Vec<_>>();
+    rows.push(vec![button("Back", "mg:back")]);
+    update_session(
+        bot,
+        sessions,
+        key,
+        session,
+        "Choose a rescheduling time to remove:".into(),
+        InlineKeyboardMarkup::new(rows),
+        Mode::ManageRemoveReschedule,
+    )
+    .await
+}
+
+async fn show_remove_silent(
+    bot: &Bot,
+    store: &SharedStore,
+    sessions: &SharedSessions,
+    key: SessionKey,
+    session: Session,
+) -> Result<()> {
+    let settings = store.lock().await.settings(session.owner.0);
+    let mut rows = settings
+        .silent_spans
+        .iter()
+        .enumerate()
+        .map(|(index, span)| {
+            vec![button(
+                format!("Remove {} - {}", span.from, span.until),
+                format!("mg:rs:{index}"),
+            )]
+        })
+        .collect::<Vec<_>>();
+    rows.push(vec![button("Back", "mg:back")]);
+    update_session(
+        bot,
+        sessions,
+        key,
+        session,
+        "Choose a silent time span to remove:".into(),
+        InlineKeyboardMarkup::new(rows),
+        Mode::ManageRemoveSilent,
+    )
+    .await
+}
+
+async fn show_task_list(
+    bot: &Bot,
+    store: &SharedStore,
+    sessions: &SharedSessions,
+    chat_id: ChatId,
+    user_id: UserId,
+    message_id: Option<teloxide::types::MessageId>,
+) -> Result<()> {
+    let (tasks, group_titles) = {
+        let db = store.lock().await;
+        let tasks = visible_tasks(&db.data, chat_id, user_id);
+        let group_titles = tasks
+            .iter()
+            .filter(|task| task.origin_chat_id < 0)
+            .map(|task| {
+                let title = db
+                    .chat(ChatId(task.origin_chat_id))
+                    .title
+                    .unwrap_or_else(|| format!("group {}", task.origin_chat_id));
+                (task.origin_chat_id, title)
+            })
+            .collect::<HashMap<_, _>>();
+        (tasks, group_titles)
     };
-    bot.edit_message_text(chat_id, message_id, description)
+    if tasks.is_empty() {
+        let text = "There are no tasks here.";
+        if let Some(message_id) = message_id {
+            bot.edit_message_text(chat_id, message_id, text)
+                .reply_markup(InlineKeyboardMarkup::new(vec![vec![button(
+                    "Cancel",
+                    "tasks:close",
+                )]]))
+                .await?;
+            insert_session(
+                sessions,
+                session_key(chat_id, user_id),
+                user_id,
+                message_id,
+                Mode::TaskList,
+            )
+            .await;
+        } else {
+            let sent = bot
+                .send_message(chat_id, text)
+                .reply_markup(InlineKeyboardMarkup::new(vec![vec![button(
+                    "Cancel",
+                    "tasks:close",
+                )]]))
+                .await?;
+            insert_session(
+                sessions,
+                session_key(chat_id, user_id),
+                user_id,
+                sent.id,
+                Mode::TaskList,
+            )
+            .await;
+        }
+        return Ok(());
+    }
+
+    let settings = store.lock().await.settings(user_id.0);
+    let zone = time::parse_zone(&settings.time_zone)?;
+    let now = unix_now();
+    let mut rows = Vec::new();
+    let mut details = Vec::new();
+    for task in tasks {
+        let title = task_title(task.display_name.as_deref(), &task.description);
+        let assignee = if chat_id.0 < 0 {
+            format!(" — {}", assignee_label(&task.assignee))
+        } else {
+            String::new()
+        };
+        let reminder = if let Some(reminder) = &task.reminder {
+            format!(
+                " ⏰ {} ({} remaining)",
+                time::format_local(reminder.due_at, zone)?,
+                remaining(reminder.due_at.saturating_sub(now))
+            )
+        } else {
+            String::new()
+        };
+        let (prefix, action) = match task.status {
+            TaskStatus::Open => ("☐", "done"),
+            TaskStatus::Completed => ("☑", "reopen"),
+        };
+        rows.push(vec![button(
+            shorten(&format!("{prefix} {title}{assignee}{reminder}"), 60),
+            format!("task:{action}:{}:{}", task.origin_chat_id, task.id),
+        )]);
+        let origin = if chat_id.0 > 0 && task.origin_chat_id < 0 {
+            format!(
+                " [{}]",
+                group_titles
+                    .get(&task.origin_chat_id)
+                    .expect("group title was collected for every group task")
+            )
+        } else {
+            String::new()
+        };
+        details.push(format!(
+            "{} {}{}{}",
+            prefix,
+            title,
+            assignee,
+            if origin.is_empty() {
+                reminder
+            } else {
+                format!("{origin}{reminder}")
+            }
+        ));
+    }
+    if chat_id.0 < 0 {
+        rows.push(vec![button("Reschedule a reminder", "tasks:reschedule")]);
+    }
+    rows.push(vec![button("Cancel", "tasks:close")]);
+    let text = format!("Tasks:\n{}", details.join("\n"));
+    let key = session_key(chat_id, user_id);
+    if let Some(message_id) = message_id {
+        update_session(
+            bot,
+            sessions,
+            key,
+            Session {
+                message_id,
+                owner: user_id,
+                mode: Mode::TaskList,
+            },
+            text,
+            InlineKeyboardMarkup::new(rows),
+            Mode::TaskList,
+        )
+        .await
+    } else {
+        let sent = bot
+            .send_message(chat_id, text)
+            .reply_markup(InlineKeyboardMarkup::new(rows))
+            .await?;
+        insert_session(sessions, key, user_id, sent.id, Mode::TaskList).await;
+        Ok(())
+    }
+}
+
+async fn start_reschedule(
+    bot: &Bot,
+    store: &SharedStore,
+    sessions: &SharedSessions,
+    chat_id: ChatId,
+    user_id: UserId,
+) -> Result<()> {
+    let tasks = {
+        let db = store.lock().await;
+        visible_tasks(&db.data, chat_id, user_id)
+            .into_iter()
+            .filter(|task| {
+                task.status == TaskStatus::Open
+                    && task.reminder.is_some()
+                    && task_can_be_managed(task, chat_id, user_id)
+            })
+            .collect::<Vec<_>>()
+    };
+    if tasks.is_empty() {
+        bot.send_message(chat_id, "There are no active task reminders to reschedule.")
+            .await?;
+        return Ok(());
+    }
+    let rows = tasks
+        .iter()
+        .map(|task| {
+            vec![button(
+                shorten(
+                    &task_title(task.display_name.as_deref(), &task.description),
+                    60,
+                ),
+                format!("rs:select:{}:{}", task.origin_chat_id, task.id),
+            )]
+        })
+        .chain(std::iter::once(vec![button("Cancel", "rs:cancel")]))
+        .collect::<Vec<_>>();
+    let sent = bot
+        .send_message(chat_id, "Choose a task whose reminder to reschedule:")
         .reply_markup(InlineKeyboardMarkup::new(rows))
         .await?;
+    insert_session(
+        sessions,
+        session_key(chat_id, user_id),
+        user_id,
+        sent.id,
+        Mode::RescheduleSelection,
+    )
+    .await;
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn show_snooze_menu(
+    bot: &Bot,
+    store: &SharedStore,
+    sessions: &SharedSessions,
+    key: SessionKey,
+    user_id: UserId,
+    origin_chat_id: i64,
+    task_id: u64,
+    return_to_tasks: bool,
+    message_id: teloxide::types::MessageId,
+    message_chat_id: ChatId,
+) -> Result<()> {
+    let task = get_task(store, origin_chat_id, task_id).await;
+    let Some(task) = task else {
+        bot.send_message(message_chat_id, "This task is no longer available.")
+            .await?;
+        return Ok(());
+    };
+    let presets = store.lock().await.settings(user_id.0).reschedule_presets;
+    let mut rows = presets
+        .iter()
+        .enumerate()
+        .map(|(index, value)| vec![button(value.clone(), format!("snz:preset:{index}"))])
+        .collect::<Vec<_>>();
+    rows.push(vec![button("Enter a custom time", "snz:custom")]);
+    rows.push(vec![button("Cancel", "snz:cancel")]);
+    let owner = user_id;
+    let sent_or_edit = bot
+        .edit_message_reply_markup(message_chat_id, message_id)
+        .reply_markup(InlineKeyboardMarkup::new(rows))
+        .await;
+    if let Err(error) = sent_or_edit {
+        log::debug!("could not replace task reminder buttons with snooze choices: {error}");
+        let sent = bot
+            .send_message(message_chat_id, "Choose a snooze time:")
+            .reply_markup(InlineKeyboardMarkup::new(vec![vec![button(
+                "Enter a custom time",
+                "snz:custom",
+            )]]))
+            .await?;
+        insert_session(
+            sessions,
+            key,
+            owner,
+            sent.id,
+            Mode::SnoozeSelect {
+                origin_chat_id,
+                task_id,
+                return_to_tasks,
+            },
+        )
+        .await;
+        return Ok(());
+    }
     sessions.lock().await.insert(
         key,
         Session {
             message_id,
             owner,
-            mode: Mode::ManageHome,
+            mode: Mode::SnoozeSelect {
+                origin_chat_id,
+                task_id,
+                return_to_tasks,
+            },
         },
     );
+    let _ = task;
     Ok(())
 }
 
-async fn show_edit_menu(
+#[allow(clippy::too_many_arguments)]
+async fn reschedule_task(
     bot: &Bot,
     store: &SharedStore,
     sessions: &SharedSessions,
     key: SessionKey,
     session: Session,
-    preset_id: u64,
+    origin_chat_id: i64,
+    task_id: u64,
+    user_id: UserId,
+    spec: &str,
+    return_to_tasks: bool,
 ) -> Result<()> {
-    let chat = store.lock().await.chat(ChatId(key.0));
-    let Some(preset) = chat.presets.iter().find(|preset| preset.id == preset_id) else {
-        finish_with_text(bot, sessions, key, session, "That preset no longer exists.").await?;
+    let task = get_task(store, origin_chat_id, task_id).await;
+    let Some(task) = task else {
+        bot.send_message(ChatId(key.0), "This task is no longer available.")
+            .await?;
         return Ok(());
     };
-    let mut rows = vec![
-        vec![button("Change name", "m:rename")],
-        vec![button("Change description", "m:description")],
-        vec![button("Add time span", "m:edit-add-span")],
-    ];
-    for span in &preset.spans {
-        rows.push(vec![button(
-            format!("Remove {}", duration_label(*span)),
-            format!("m:rmspan:{}:{span}", preset.id),
-        )]);
+    if task.status != TaskStatus::Open || !task_can_be_managed(&task, ChatId(key.0), user_id) {
+        bot.send_message(ChatId(key.0), "You cannot reschedule this task.")
+            .await?;
+        return Ok(());
     }
-    rows.push(vec![button("Back", "m:back")]);
-    let text = format!(
-        "Editing {}\n\n{}\n\nSuggested times: {}",
-        preset.name,
-        if preset.description.is_empty() {
-            "(no description)"
-        } else {
-            &preset.description
-        },
-        spans_text(&preset.spans)
-    );
-    bot.edit_message_text(ChatId(key.0), session.message_id, text)
-        .reply_markup(InlineKeyboardMarkup::new(rows))
-        .await?;
-    sessions.lock().await.insert(
-        key,
-        Session {
-            mode: Mode::EditMenu { preset_id },
-            ..session
-        },
-    );
-    Ok(())
-}
-
-async fn show_recipient_menu(
-    bot: &Bot,
-    store: &SharedStore,
-    sessions: &SharedSessions,
-    key: SessionKey,
-    session: Session,
-    preset_id: u64,
-    offset: usize,
-    chat_id: ChatId,
-) -> Result<()> {
-    let chat = store.lock().await.chat(chat_id);
-    let mut rows = vec![vec![button("Everyone in this chat", "r:target:all")]];
-    let offset = offset.min(
-        chat.participants
-            .len()
-            .saturating_sub(1)
-            .checked_div(PARTICIPANTS_PER_PAGE)
-            .unwrap_or(0)
-            * PARTICIPANTS_PER_PAGE,
-    );
-    for participant in chat
-        .participants
-        .iter()
-        .skip(offset)
-        .take(PARTICIPANTS_PER_PAGE)
+    let reminder = task
+        .reminder
+        .as_ref()
+        .context("task has no reminder to reschedule")?;
+    let zone = time::parse_zone(&reminder.time_zone)?;
+    let due_at = time::TimeSpec::parse(spec)?.resolve(unix_now(), zone)?;
     {
-        rows.push(vec![button(
-            shorten(&participant_label(participant), 60),
-            format!("r:target:user:{}", participant.id),
-        )]);
-    }
-    let mut page_buttons = Vec::new();
-    if offset > 0 {
-        page_buttons.push(button(
-            "Previous",
-            format!("r:page:{}", offset.saturating_sub(PARTICIPANTS_PER_PAGE)),
-        ));
-    }
-    if offset + PARTICIPANTS_PER_PAGE < chat.participants.len() {
-        page_buttons.push(button(
-            "Next",
-            format!("r:page:{}", offset + PARTICIPANTS_PER_PAGE),
-        ));
-    }
-    if !page_buttons.is_empty() {
-        rows.push(page_buttons);
-    }
-    rows.push(vec![button("Cancel", "r:cancel")]);
-    let text = if chat_id.0 < 0 {
-        "Who should be reminded? Choose everyone in this chat, or a specific person.\n\nThe bot can offer members it has seen in messages or commands."
-    } else {
-        "Who should be reminded?"
-    };
-    update_session(
-        bot,
-        sessions,
-        key,
-        session,
-        text.into(),
-        InlineKeyboardMarkup::new(rows),
-        Mode::RemindRecipient { preset_id, offset },
-    )
-    .await
-}
-
-async fn show_span_menu(
-    bot: &Bot,
-    store: &SharedStore,
-    sessions: &SharedSessions,
-    key: SessionKey,
-    session: Session,
-    preset_id: u64,
-    recipient: Recipient,
-    chat_id: ChatId,
-) -> Result<()> {
-    let chat = store.lock().await.chat(chat_id);
-    let Some(preset) = chat.presets.iter().find(|preset| preset.id == preset_id) else {
-        finish_with_text(bot, sessions, key, session, "That preset no longer exists.").await?;
-        return Ok(());
-    };
-    let mut rows = preset
-        .spans
-        .iter()
-        .map(|span| vec![button(duration_label(*span), format!("r:span:{span}"))])
-        .collect::<Vec<_>>();
-    rows.push(vec![button("Enter a custom time", "r:custom")]);
-    rows.push(vec![button("Cancel", "r:cancel")]);
-    let name = preset.name.clone();
-    update_session(
-        bot,
-        sessions,
-        key,
-        session,
-        format!(
-            "Choose when to remind {} about “{}”:",
-            recipient_label(&recipient),
-            name
-        ),
-        InlineKeyboardMarkup::new(rows),
-        Mode::RemindSpan {
-            preset_id,
-            recipient,
-        },
-    )
-    .await
-}
-
-async fn create_reminder(
-    bot: &Bot,
-    store: &SharedStore,
-    sessions: &SharedSessions,
-    key: SessionKey,
-    session: Session,
-    chat_id: ChatId,
-    preset_id: u64,
-    recipient: Recipient,
-    seconds: u64,
-) -> Result<()> {
-    let now = unix_now();
-    let due_at = now.saturating_add(seconds);
-    let (preset, reminder_id) = {
         let mut db = store.lock().await;
-        let chat = db.chat_mut(chat_id);
-        let Some(preset) = chat.presets.iter().find(|p| p.id == preset_id).cloned() else {
-            finish_with_text(bot, sessions, key, session, "That preset no longer exists.").await?;
-            return Ok(());
-        };
-        let last_reminder_id = chat
-            .reminders
-            .iter()
-            .map(|reminder| reminder.id)
-            .max()
-            .unwrap_or(0)
-            .max(chat.next_reminder_id);
-        let reminder_id = last_reminder_id
-            .checked_add(1)
-            .context("reminder id space exhausted")?;
-        chat.next_reminder_id = reminder_id;
-        chat.reminders.push(ActiveReminder {
-            id: reminder_id,
-            preset_name: preset.name.clone(),
-            description: preset.description.clone(),
-            recipient: recipient.clone(),
-            due_at,
-            next_notification_at: Some(due_at),
-            sent_count: 0,
-            notification_message_ids: Vec::new(),
-            delivery_failed: false,
-        });
+        let task = find_task_mut(db.chat_mut(ChatId(origin_chat_id)), task_id)
+            .context("task disappeared while rescheduling")?;
+        let reminder = task
+            .reminder
+            .as_mut()
+            .context("task reminder disappeared while rescheduling")?;
+        reminder.due_at = due_at;
+        reminder.local_spec = spec.to_ascii_lowercase();
+        reminder.next_notification_at = Some(due_at);
+        reminder.sent_count = 0;
+        reminder.delivery_failed = false;
+        reminder.notifications.clear();
+        task.status = TaskStatus::Open;
+        task.completed_at = None;
         db.save().await?;
-        (preset, reminder_id)
-    };
-    let delivery_note = if matches!(&recipient, Recipient::User { .. }) {
-        "\nThe target must have started a private chat with the bot to receive this."
-    } else {
-        ""
-    };
-    let text = format!(
-        "Reminder #{} set: {} for {} in {} ({}).",
-        reminder_id,
-        preset.name,
-        recipient_label(&recipient),
-        duration_label(seconds),
-        utc_timestamp(due_at)
-    ) + delivery_note;
-    finish_with_text(bot, sessions, key, session, &text).await
-}
-
-async fn acknowledge(
-    bot: &Bot,
-    store: &SharedStore,
-    query: &CallbackQuery,
-    origin_chat_id: ChatId,
-    message_chat_id: ChatId,
-    message_id: teloxide::types::MessageId,
-    reminder_id: u64,
-) -> Result<()> {
-    let active_recipient = {
-        let db = store.lock().await;
-        db.chat(origin_chat_id)
-            .reminders
-            .into_iter()
-            .find(|reminder| reminder.id == reminder_id)
-            .map(|reminder| reminder.recipient)
-    };
-    if let Some(Recipient::User { id, .. }) = &active_recipient
-        && *id != query.from.id.0
-    {
-        bot.answer_callback_query(query.id.clone())
-            .text("Only the reminder target can acknowledge this")
-            .await?;
-        return Ok(());
     }
-
-    let was_active = remove_active_reminder(store, origin_chat_id, reminder_id).await?;
-    bot.answer_callback_query(query.id.clone())
-        .text(if was_active {
-            "Reminder acknowledged"
-        } else {
-            "This reminder is already finished"
-        })
+    if return_to_tasks {
+        show_task_list(
+            bot,
+            store,
+            sessions,
+            ChatId(key.0),
+            user_id,
+            Some(session.message_id),
+        )
         .await?;
-    if was_active {
-        bot.edit_message_reply_markup(message_chat_id, message_id)
-            .reply_markup(InlineKeyboardMarkup::default())
-            .await?;
+    } else {
+        let display_zone = time::parse_zone(&store.lock().await.settings(user_id.0).time_zone)?;
+        let display = time::format_local(due_at, display_zone)?;
+        bot.edit_message_text(
+            ChatId(key.0),
+            session.message_id,
+            format!("Reminder snoozed until {display}."),
+        )
+        .reply_markup(InlineKeyboardMarkup::default())
+        .await?;
+        sessions.lock().await.remove(&key);
     }
     Ok(())
 }
 
-async fn acknowledge_text_reply(
+async fn handle_ok_reply(
     bot: &Bot,
     store: &SharedStore,
     message: &Message,
     user_id: UserId,
-    text: &str,
 ) -> Result<bool> {
-    if !is_acknowledgment_text(text) {
-        return Ok(false);
-    }
-
-    let message_chat_id = message.chat.id;
-    let mut candidates = {
+    let candidates = {
         let db = store.lock().await;
         db.data
             .chats
-            .iter()
-            .filter_map(|(id, chat)| {
-                let origin_chat_id = ChatId(id.parse().ok()?);
-                Some(
-                    chat.reminders
-                        .iter()
-                        .filter(|reminder| {
-                            reminder_matches_acknowledgment_chat(
-                                origin_chat_id,
-                                &reminder.recipient,
-                                message_chat_id,
-                                user_id,
-                            )
-                        })
-                        .map(|reminder| {
-                            (
-                                origin_chat_id,
-                                reminder.id,
-                                reminder.notification_message_ids.clone(),
-                            )
-                        })
-                        .collect::<Vec<_>>(),
-                )
+            .values()
+            .flat_map(|chat| chat.tasks.iter())
+            .filter(|task| {
+                task.status == TaskStatus::Open
+                    && task.reminder.is_some()
+                    && task_can_be_managed(task, message.chat.id, user_id)
             })
-            .flatten()
+            .filter_map(|task| {
+                let reminder = task.reminder.as_ref()?;
+                let matches_delivery = reminder.notifications.iter().any(|sent| {
+                    sent.chat_id == message.chat.id.0
+                        && message
+                            .reply_to_message()
+                            .is_some_and(|reply| reply.id.0 == sent.message_id)
+                });
+                let sent_here = reminder
+                    .notifications
+                    .iter()
+                    .any(|sent| sent.chat_id == message.chat.id.0);
+                let delivered_here = match &task.assignee {
+                    Assignee::Everyone => task.origin_chat_id == message.chat.id.0,
+                    Assignee::User { id, .. } => {
+                        *id == user_id.0 && *id as i64 == message.chat.id.0
+                    }
+                };
+                (matches_delivery
+                    || (message.reply_to_message().is_none() && delivered_here && sent_here))
+                    .then_some((task.origin_chat_id, task.id))
+            })
             .collect::<Vec<_>>()
     };
-
-    if let Some(reply) = message.reply_to_message() {
-        candidates.retain(|(_, _, notification_ids)| notification_ids.contains(&reply.id.0));
-    }
-
     match candidates.as_slice() {
         [] => Ok(false),
-        [(origin_chat_id, reminder_id, _)] => {
-            if remove_active_reminder(store, *origin_chat_id, *reminder_id).await? {
-                bot.send_message(message_chat_id, "Reminder acknowledged.")
-                    .await?;
-            }
+        [(origin, id)] => {
+            set_task_status(
+                store,
+                *origin,
+                *id,
+                user_id,
+                message.chat.id,
+                TaskStatus::Completed,
+            )
+            .await?;
+            bot.send_message(message.chat.id, "Task completed.").await?;
             Ok(true)
         }
         _ => {
             bot.send_message(
-                message_chat_id,
-                "More than one reminder is active here. Reply \"OK\" to the specific reminder you want to acknowledge.",
+                message.chat.id,
+                "More than one reminder is active here. Reply `OK` to the specific reminder.",
             )
             .await?;
             Ok(true)
@@ -1291,210 +2494,941 @@ async fn acknowledge_text_reply(
     }
 }
 
-async fn remove_active_reminder(
-    store: &SharedStore,
-    origin_chat_id: ChatId,
-    reminder_id: u64,
-) -> Result<bool> {
-    let mut db = store.lock().await;
-    let chat = db.chat_mut(origin_chat_id);
-    let previous_len = chat.reminders.len();
-    chat.reminders.retain(|reminder| reminder.id != reminder_id);
-    let removed = previous_len != chat.reminders.len();
-    if removed {
-        db.save().await?;
-    }
-    Ok(removed)
-}
-
-fn is_acknowledgment_text(text: &str) -> bool {
+fn is_ok_reply(text: &str) -> bool {
     text.trim().eq_ignore_ascii_case("OK")
 }
 
-fn reminder_matches_acknowledgment_chat(
-    origin_chat_id: ChatId,
-    recipient: &Recipient,
-    message_chat_id: ChatId,
-    user_id: UserId,
-) -> bool {
-    let is_recipient = match recipient {
-        Recipient::Everyone => true,
-        Recipient::User { id, .. } => *id == user_id.0,
-    };
-    is_recipient && notification_chat_id(origin_chat_id, recipient).ok() == Some(message_chat_id)
+fn parse_task_action(data: &str) -> Option<(&str, i64, u64)> {
+    let mut parts = data.split(':');
+    if parts.next()? != "task" {
+        return None;
+    }
+    let action = parts.next()?;
+    let origin = parts.next()?.parse().ok()?;
+    let task_id = parts.next()?.parse().ok()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    Some((action, origin, task_id))
 }
 
-async fn reminder_scheduler(bot: Bot, store: SharedStore) {
-    loop {
-        sleep(Duration::from_secs(1)).await;
-        let now = unix_now();
-        let due = {
-            let db = store.lock().await;
-            db.data
-                .chats
-                .iter()
-                .flat_map(|(chat_id, chat)| {
-                    let chat_id = chat_id.parse::<i64>().ok().map(ChatId);
-                    chat.reminders.iter().filter_map(move |reminder| {
-                        (reminder
-                            .next_notification_at
-                            .is_some_and(|next| next <= now))
-                        .then(|| chat_id.map(|chat_id| (chat_id, reminder.clone())))
-                        .flatten()
-                    })
-                })
-                .collect::<Vec<_>>()
-        };
+fn parse_origin_task(data: &str, prefix: &str) -> Option<(i64, u64)> {
+    let rest = data.strip_prefix(prefix)?;
+    let (origin, task_id) = rest.split_once(':')?;
+    Some((origin.parse().ok()?, task_id.parse().ok()?))
+}
 
-        for (chat_id, reminder) in due {
-            let is_direct = matches!(&reminder.recipient, Recipient::User { .. });
-            let result = match notification_chat_id(chat_id, &reminder.recipient) {
-                Ok(destination) => bot
-                    .send_message(destination, reminder_message(&reminder))
-                    .parse_mode(ParseMode::Html)
-                    .reply_markup(acknowledge_keyboard(chat_id, reminder.id))
-                    .await
-                    .map_err(|error| error.to_string()),
-                Err(error) => Err(error.to_string()),
-            };
-            let delivery_error = result.as_ref().err().cloned();
-            let next_attempt = unix_now().saturating_add(30);
-            let mut db = store.lock().await;
-            let chat = db.chat_mut(chat_id);
-            let Some(active) = chat
-                .reminders
-                .iter_mut()
-                .find(|active| active.id == reminder.id)
-            else {
-                continue;
-            };
-            match result {
-                Ok(message) => {
-                    active.sent_count = active.sent_count.saturating_add(1);
-                    active.delivery_failed = false;
-                    active.notification_message_ids.push(message.id.0);
-                    active.next_notification_at = if active.sent_count <= 10 {
-                        Some(next_attempt)
-                    } else {
-                        None
-                    };
-                }
-                Err(error) => {
-                    error!("failed to send reminder {}: {error}", reminder.id);
-                    if is_direct {
-                        active.delivery_failed = true;
-                        active.next_notification_at = None;
-                    } else {
-                        active.next_notification_at = Some(next_attempt);
-                    }
-                }
+fn visible_tasks(data: &Database, chat_id: ChatId, user_id: UserId) -> Vec<Task> {
+    let mut tasks = data
+        .chats
+        .values()
+        .flat_map(|chat| chat.tasks.iter())
+        .filter(|task| {
+            if chat_id.0 < 0 {
+                task.origin_chat_id == chat_id.0
+            } else {
+                (task.origin_chat_id == chat_id.0 && task.creator_id == user_id.0)
+                    || matches!(&task.assignee, Assignee::User { id, .. } if *id == user_id.0)
             }
-            if let Err(error) = db.save().await {
-                error!("failed to persist reminder delivery status: {error:#}");
-            }
-            drop(db);
+        })
+        .cloned()
+        .collect::<Vec<_>>();
+    tasks.sort_by_key(|task| {
+        (
+            task.status == TaskStatus::Completed,
+            task.reminder.is_none(),
+            task.id,
+        )
+    });
+    tasks
+}
 
-            if is_direct && let Some(error) = delivery_error {
-                error!(
-                    "private delivery for reminder {} failed; target must start the bot: {error}",
-                    reminder.id
-                );
-                if let Err(notice_error) = bot
-                    .send_message(
-                        chat_id,
-                        format!(
-                            "I couldn't send the private reminder to {}. They need to open a 1:1 chat with the bot and press Start.",
-                            recipient_label(&reminder.recipient)
-                        ),
-                    )
-                    .await
-                {
-                    error!("could not report private reminder delivery failure: {notice_error}");
-                }
-            }
+async fn get_task(store: &SharedStore, origin_chat_id: i64, task_id: u64) -> Option<Task> {
+    store
+        .lock()
+        .await
+        .chat(ChatId(origin_chat_id))
+        .tasks
+        .into_iter()
+        .find(|task| task.id == task_id)
+}
+
+fn find_task_mut(chat: &mut ChatData, task_id: u64) -> Option<&mut Task> {
+    chat.tasks.iter_mut().find(|task| task.id == task_id)
+}
+
+fn task_can_be_managed(task: &Task, current_chat_id: ChatId, user_id: UserId) -> bool {
+    match &task.assignee {
+        Assignee::Everyone => task.origin_chat_id == current_chat_id.0,
+        Assignee::User { id, .. } => {
+            *id == user_id.0
+                && (task.origin_chat_id == current_chat_id.0 || *id as i64 == current_chat_id.0)
         }
     }
 }
 
-fn notification_chat_id(origin_chat_id: ChatId, recipient: &Recipient) -> Result<ChatId> {
-    match recipient {
-        Recipient::Everyone => Ok(origin_chat_id),
-        Recipient::User { id, .. } => Ok(ChatId(
-            i64::try_from(*id).context("target user id does not fit Telegram chat id")?,
-        )),
+async fn set_task_status(
+    store: &SharedStore,
+    origin_chat_id: i64,
+    task_id: u64,
+    user_id: UserId,
+    current_chat_id: ChatId,
+    status: TaskStatus,
+) -> Result<bool> {
+    let now = unix_now();
+    let mut db = store.lock().await;
+    let Some(task) = find_task_mut(db.chat_mut(ChatId(origin_chat_id)), task_id) else {
+        return Ok(false);
+    };
+    if !task_can_be_managed(task, current_chat_id, user_id) {
+        return Ok(false);
+    }
+    if task.status == status {
+        return Ok(false);
+    }
+    task.status = status.clone();
+    match status {
+        TaskStatus::Completed => {
+            task.completed_at = Some(now);
+            if let Some(reminder) = task.reminder.as_mut() {
+                reminder.next_notification_at = None;
+            }
+        }
+        TaskStatus::Open => {
+            task.completed_at = None;
+            if let Some(reminder) = task.reminder.as_mut() {
+                reminder.next_notification_at = Some(reminder.due_at.max(now));
+                reminder.sent_count = 0;
+                reminder.delivery_failed = false;
+                reminder.notifications.clear();
+            }
+        }
+    }
+    db.save().await?;
+    Ok(true)
+}
+
+fn task_title(display_name: Option<&str>, description: &str) -> String {
+    match display_name.filter(|name| !name.is_empty()) {
+        Some(name) => format!("{name}: {description}"),
+        None => description.to_string(),
     }
 }
 
-fn reminder_message(reminder: &ActiveReminder) -> String {
-    let text = match &reminder.recipient {
-        Recipient::Everyone => "everyone in this chat",
-        Recipient::User { .. } => "you",
-    };
-    let description = if reminder.description.is_empty() {
-        String::new()
-    } else {
-        format!("\n{}", escape_html(&reminder.description))
-    };
-    format!(
-        "⏰ Reminder for {text}: <b>{}</b>{description}\nPlease acknowledge this reminder.",
-        escape_html(&reminder.preset_name)
+fn assignee_label(assignee: &Assignee) -> String {
+    match assignee {
+        Assignee::Everyone => "everyone".into(),
+        Assignee::User { name, .. } => name.clone(),
+    }
+}
+
+async fn start_recurring_menu(
+    bot: &Bot,
+    store: &SharedStore,
+    sessions: &SharedSessions,
+    chat_id: ChatId,
+    user_id: UserId,
+) -> Result<()> {
+    show_recurring_home(
+        bot,
+        store,
+        sessions,
+        session_key(chat_id, user_id),
+        user_id,
+        None,
     )
+    .await
 }
 
-fn acknowledge_keyboard(origin_chat_id: ChatId, reminder_id: u64) -> InlineKeyboardMarkup {
-    InlineKeyboardMarkup::new(vec![vec![button(
-        "Acknowledge",
-        format!("ack:{}:{reminder_id}", origin_chat_id.0),
-    )]])
-}
-
-fn parse_acknowledgment(data: &str, message_chat_id: ChatId) -> Option<(ChatId, u64)> {
-    let payload = data.strip_prefix("ack:")?;
-    if let Some((origin_chat_id, reminder_id)) = payload.split_once(':') {
-        Some((
-            ChatId(origin_chat_id.parse().ok()?),
-            reminder_id.parse().ok()?,
-        ))
+async fn show_recurring_home(
+    bot: &Bot,
+    store: &SharedStore,
+    sessions: &SharedSessions,
+    key: SessionKey,
+    owner: UserId,
+    session: Option<Session>,
+) -> Result<()> {
+    let recurring = store.lock().await.chat(ChatId(key.0)).recurring;
+    let mut rows = vec![vec![button("Create recurring task", "rec:add")]];
+    rows.extend(recurring.iter().map(|item| {
+        vec![button(
+            shorten(&item.name, 60),
+            format!("rec:edit:{}", item.id),
+        )]
+    }));
+    rows.push(vec![button("Cancel", "rec:close")]);
+    let text = if recurring.is_empty() {
+        "No recurring tasks yet. Create one to add tasks automatically.".into()
     } else {
-        Some((message_chat_id, payload.parse().ok()?))
+        format!(
+            "Recurring tasks:\n{}",
+            recurring
+                .iter()
+                .map(|item| format!(
+                    "• {} — {} — {}",
+                    item.name,
+                    item.time_spec,
+                    assignee_label(&item.assignee)
+                ))
+                .collect::<Vec<_>>()
+                .join("\n")
+        )
+    };
+    render_or_send(
+        bot,
+        sessions,
+        key,
+        owner,
+        session,
+        text,
+        InlineKeyboardMarkup::new(rows),
+        Mode::ReoccurHome,
+    )
+    .await
+}
+
+async fn continue_recurring_creation(
+    bot: &Bot,
+    store: &SharedStore,
+    sessions: &SharedSessions,
+    key: SessionKey,
+    session: Session,
+    mut draft: RecurringDraft,
+) -> Result<()> {
+    if key.0 > 0 {
+        draft.assignee = Some(Assignee::User {
+            id: session.owner.0,
+            name: "you".into(),
+        });
+        create_recurring_definition(bot, store, sessions, key, session, draft).await
+    } else {
+        let participants = store.lock().await.chat(ChatId(key.0)).participants;
+        let mut rows = Vec::new();
+        if key.0 < 0 {
+            rows.push(vec![button(
+                "Everyone in this group",
+                "rec:assign:everyone",
+            )]);
+        }
+        rows.extend(participants.into_iter().map(|participant| {
+            vec![button(
+                participant_label(&participant),
+                format!("rec:assign:user:{}", participant.id),
+            )]
+        }));
+        rows.push(vec![button("Cancel", "rec:cancel")]);
+        update_session(
+            bot,
+            sessions,
+            key,
+            session,
+            "Assign this recurring task to:".into(),
+            InlineKeyboardMarkup::new(rows),
+            Mode::ReoccurAssignee { draft },
+        )
+        .await
     }
 }
 
-fn cancel_keyboard(chat: &ChatData) -> InlineKeyboardMarkup {
-    let rows: Vec<Vec<InlineKeyboardButton>> = chat
-        .reminders
+async fn create_recurring_definition(
+    bot: &Bot,
+    store: &SharedStore,
+    sessions: &SharedSessions,
+    key: SessionKey,
+    session: Session,
+    draft: RecurringDraft,
+) -> Result<()> {
+    let settings = store.lock().await.settings(session.owner.0);
+    let zone = time::parse_zone(&settings.time_zone)?;
+    let rule = match time::TimeSpec::parse(&draft.time_spec)? {
+        time::TimeSpec::Absolute(rule) => rule,
+        time::TimeSpec::Duration(_) => {
+            anyhow::bail!("Recurring tasks require an absolute local-time rule.")
+        }
+    };
+    let next_at = time::next_occurrence(&rule, unix_now(), zone)
+        .context("could not calculate the next recurring occurrence")?
+        .timestamp() as u64;
+    let assignee = draft
+        .assignee
+        .context("recurring-task assignee was not selected")?;
+    let id = {
+        let mut db = store.lock().await;
+        let chat = db.chat_mut(ChatId(key.0));
+        let id = chat
+            .recurring
+            .iter()
+            .map(|item| item.id)
+            .max()
+            .unwrap_or(0)
+            .max(chat.next_recurring_id)
+            .checked_add(1)
+            .context("recurring-task id space exhausted")?;
+        chat.next_recurring_id = id;
+        chat.recurring.push(RecurringDefinition {
+            id,
+            name: draft.name,
+            description: draft.description,
+            time_spec: draft.time_spec,
+            assignee,
+            creator_id: session.owner.0,
+            time_zone: zone.name().to_string(),
+            next_at,
+            enabled: true,
+        });
+        db.save().await?;
+        id
+    };
+    show_recurring_edit(bot, store, sessions, key, session, id).await
+}
+
+async fn show_recurring_edit(
+    bot: &Bot,
+    store: &SharedStore,
+    sessions: &SharedSessions,
+    key: SessionKey,
+    session: Session,
+    id: u64,
+) -> Result<()> {
+    let recurring = store
+        .lock()
+        .await
+        .chat(ChatId(key.0))
+        .recurring
+        .into_iter()
+        .find(|item| item.id == id);
+    let Some(recurring) = recurring else {
+        return finish_with_text(
+            bot,
+            sessions,
+            key,
+            session,
+            "That recurring task no longer exists.",
+        )
+        .await;
+    };
+    let zone = time::parse_zone(&recurring.time_zone)?;
+    let next_at = time::format_local(recurring.next_at, zone)?;
+    let rows = vec![
+        vec![button("Change short name", "rec:rename")],
+        vec![button("Change description", "rec:description")],
+        vec![button("Change time specification", "rec:time")],
+        vec![button("Change assignee", "rec:assignee")],
+        vec![button("Back", "rec:back")],
+    ];
+    update_session(
+        bot,
+        sessions,
+        key,
+        session,
+        format!(
+            "Editing recurring task {}\n\n{}\nTime: {}\nNext occurrence: {}\nAssignee: {}",
+            recurring.name,
+            recurring.description,
+            recurring.time_spec,
+            next_at,
+            assignee_label(&recurring.assignee)
+        ),
+        InlineKeyboardMarkup::new(rows),
+        Mode::ReoccurEdit { id },
+    )
+    .await
+}
+
+async fn show_recurring_assignee_menu(
+    bot: &Bot,
+    store: &SharedStore,
+    sessions: &SharedSessions,
+    key: SessionKey,
+    session: Session,
+    id: u64,
+) -> Result<()> {
+    let participants = store.lock().await.chat(ChatId(key.0)).participants;
+    let mut rows = vec![vec![button(
+        "Everyone in this group",
+        "rec:assign:everyone",
+    )]];
+    rows.extend(participants.into_iter().map(|participant| {
+        vec![button(
+            participant_label(&participant),
+            format!("rec:assign:user:{}", participant.id),
+        )]
+    }));
+    if key.0 > 0 {
+        rows.push(vec![button("Assign to me", "rec:no-assignee")]);
+    }
+    rows.push(vec![button("Back", "rec:back")]);
+    update_session(
+        bot,
+        sessions,
+        key,
+        session,
+        "Choose the assignee:".into(),
+        InlineKeyboardMarkup::new(rows),
+        Mode::ReoccurEditAssignee { id },
+    )
+    .await
+}
+
+fn find_recurring_mut(chat: &mut ChatData, id: u64) -> Option<&mut RecurringDefinition> {
+    chat.recurring.iter_mut().find(|item| item.id == id)
+}
+
+async fn show_task_list_for_reschedule(
+    bot: &Bot,
+    store: &SharedStore,
+    sessions: &SharedSessions,
+    key: SessionKey,
+    session: Session,
+) -> Result<()> {
+    let tasks = {
+        let db = store.lock().await;
+        visible_tasks(&db.data, ChatId(key.0), session.owner)
+            .into_iter()
+            .filter(|task| {
+                task.status == TaskStatus::Open
+                    && task.reminder.is_some()
+                    && task_can_be_managed(task, ChatId(key.0), session.owner)
+            })
+            .collect::<Vec<_>>()
+    };
+    if tasks.is_empty() {
+        return finish_with_text(
+            bot,
+            sessions,
+            key,
+            session,
+            "There are no reminders to reschedule.",
+        )
+        .await;
+    }
+    let mut rows = tasks
         .iter()
-        .map(|reminder| {
+        .map(|task| {
             vec![button(
                 shorten(
-                    &format!(
-                        "{} — {} — {}",
-                        reminder.preset_name,
-                        recipient_label(&reminder.recipient),
-                        utc_timestamp(reminder.due_at)
-                    ),
+                    &task_title(task.display_name.as_deref(), &task.description),
                     60,
                 ),
-                format!("c:cancel:{}", reminder.id),
+                format!("rs:select:{}:{}", task.origin_chat_id, task.id),
             )]
         })
-        .chain(std::iter::once(vec![button("Done", "c:done")]))
-        .collect();
-    InlineKeyboardMarkup::new(rows)
+        .collect::<Vec<_>>();
+    rows.push(vec![button("Cancel", "rs:cancel")]);
+    update_session(
+        bot,
+        sessions,
+        key,
+        session,
+        "Choose a reminder to reschedule:".into(),
+        InlineKeyboardMarkup::new(rows),
+        Mode::RescheduleSelection,
+    )
+    .await
 }
 
-fn add_span_keyboard() -> InlineKeyboardMarkup {
-    InlineKeyboardMarkup::new(vec![
-        vec![button("Add time span", "m:add-span")],
-        vec![button("Finish", "m:finish-add")],
-    ])
+async fn start_reschedule_with_session(
+    bot: &Bot,
+    store: &SharedStore,
+    sessions: &SharedSessions,
+    key: SessionKey,
+    session: Session,
+) -> Result<()> {
+    show_task_list_for_reschedule(bot, store, sessions, key, session).await
 }
 
-fn confirm_delete_keyboard() -> InlineKeyboardMarkup {
+async fn periodic_handler(bot: Bot, store: SharedStore) {
+    loop {
+        if let Err(error) = periodic_tick(&bot, &store).await {
+            error!("periodic task handler failed: {error:#}");
+        }
+        sleep(Duration::from_secs(PERIODIC_INTERVAL_SECONDS)).await;
+    }
+}
+
+async fn reconcile_recurring_after_startup(store: &SharedStore) -> Result<()> {
+    let now = unix_now();
+    let mut db = store.lock().await;
+    let mut changed = false;
+    for chat in db.data.chats.values_mut() {
+        for definition in &mut chat.recurring {
+            if definition.next_at > now {
+                continue;
+            }
+            let zone = time::parse_zone(&definition.time_zone)?;
+            let rule = match time::TimeSpec::parse(&definition.time_spec)? {
+                time::TimeSpec::Absolute(rule) => rule,
+                time::TimeSpec::Duration(_) => {
+                    anyhow::bail!("recurring definition {} has a relative time", definition.id)
+                }
+            };
+            definition.next_at = time::next_occurrence(&rule, now, zone)
+                .context("could not reconcile the next recurring occurrence")?
+                .timestamp() as u64;
+            changed = true;
+        }
+    }
+    if changed {
+        db.save().await?;
+    }
+    Ok(())
+}
+
+async fn periodic_tick(bot: &Bot, store: &SharedStore) -> Result<()> {
+    generate_recurring_tasks(store).await?;
+    cleanup_completed_tasks(store).await?;
+    deliver_due_reminders(bot, store).await
+}
+
+async fn generate_recurring_tasks(store: &SharedStore) -> Result<()> {
+    let now = unix_now();
+    let mut db = store.lock().await;
+    let chat_ids = db.data.chats.keys().cloned().collect::<Vec<_>>();
+    let mut changed = false;
+    for key in chat_ids {
+        let Ok(origin_chat_id) = key.parse::<i64>() else {
+            continue;
+        };
+        let chat = db.chat_mut(ChatId(origin_chat_id));
+        let due = chat
+            .recurring
+            .iter()
+            .filter(|definition| definition.enabled && definition.next_at <= now)
+            .cloned()
+            .collect::<Vec<_>>();
+        for definition in due {
+            let zone = time::parse_zone(&definition.time_zone)?;
+            let rule = match time::TimeSpec::parse(&definition.time_spec)? {
+                time::TimeSpec::Absolute(rule) => rule,
+                time::TimeSpec::Duration(_) => {
+                    anyhow::bail!("recurring definition {} has a relative time", definition.id)
+                }
+            };
+            let occurrence_at = definition.next_at;
+            let occurrence_key = occurrence_at.to_string();
+            if !chat.tasks.iter().any(|task| {
+                task.recurring_id == Some(definition.id)
+                    && task.occurrence_key.as_deref() == Some(occurrence_key.as_str())
+            }) {
+                let id = chat
+                    .tasks
+                    .iter()
+                    .map(|task| task.id)
+                    .max()
+                    .unwrap_or(0)
+                    .max(chat.next_task_id)
+                    .checked_add(1)
+                    .context("task id space exhausted")?;
+                chat.next_task_id = id;
+                chat.tasks.push(Task {
+                    id,
+                    origin_chat_id,
+                    creator_id: definition.creator_id,
+                    assignee: definition.assignee.clone(),
+                    description: definition.description.clone(),
+                    display_name: Some(definition.name.clone()),
+                    status: TaskStatus::Open,
+                    created_at: now,
+                    completed_at: None,
+                    time_zone: definition.time_zone.clone(),
+                    reminder: Some(Reminder {
+                        due_at: occurrence_at,
+                        local_spec: definition.time_spec.clone(),
+                        time_zone: definition.time_zone.clone(),
+                        next_notification_at: Some(now),
+                        sent_count: 0,
+                        delivery_failed: false,
+                        notifications: Vec::new(),
+                    }),
+                    recurring_id: Some(definition.id),
+                    occurrence_key: Some(occurrence_key),
+                });
+            }
+            let next_at = time::next_occurrence(&rule, now, zone)
+                .context("could not calculate the next recurring occurrence")?
+                .timestamp() as u64;
+            if let Some(active) = chat
+                .recurring
+                .iter_mut()
+                .find(|item| item.id == definition.id)
+            {
+                active.next_at = next_at;
+            }
+            changed = true;
+        }
+    }
+    if changed {
+        db.save().await?;
+    }
+    Ok(())
+}
+
+async fn cleanup_completed_tasks(store: &SharedStore) -> Result<()> {
+    let now = unix_now();
+    let mut db = store.lock().await;
+    let user_settings = db.data.users.clone();
+    let mut changed = false;
+    for chat in db.data.chats.values_mut() {
+        let mut keep = Vec::with_capacity(chat.tasks.len());
+        for task in chat.tasks.drain(..) {
+            let Some(completed_at) = task
+                .completed_at
+                .filter(|_| task.status == TaskStatus::Completed)
+            else {
+                keep.push(task);
+                continue;
+            };
+            let settings = user_settings
+                .get(&task.creator_id.to_string())
+                .cloned()
+                .unwrap_or_default();
+            let zone = time::parse_zone(&settings.time_zone)?;
+            let cleanup_time = time::parse_clock(&settings.cleanup_time)?;
+            let local_today = time::local_today(now, zone)?;
+            let today_cutoff = time::at_local_time(local_today, cleanup_time, zone);
+            let cutoff = if now >= today_cutoff {
+                today_cutoff
+            } else {
+                let yesterday = local_today
+                    .pred_opt()
+                    .context("date underflow while cleaning completed tasks")?;
+                time::at_local_time(yesterday, cleanup_time, zone)
+            };
+            if completed_at >= cutoff {
+                keep.push(task);
+            } else {
+                changed = true;
+            }
+        }
+        chat.tasks = keep;
+    }
+    if changed {
+        db.save().await?;
+    }
+    Ok(())
+}
+
+async fn deliver_due_reminders(bot: &Bot, store: &SharedStore) -> Result<()> {
+    let now = unix_now();
+    let due = {
+        let db = store.lock().await;
+        db.data
+            .chats
+            .values()
+            .flat_map(|chat| chat.tasks.iter())
+            .filter_map(|task| {
+                let reminder = task.reminder.as_ref()?;
+                (task.status == TaskStatus::Open
+                    && reminder
+                        .next_notification_at
+                        .is_some_and(|next| next <= now))
+                .then(|| task.clone())
+            })
+            .collect::<Vec<_>>()
+    };
+    for task in due {
+        if is_task_silent(store, &task, now).await? {
+            continue;
+        }
+        let destination = match &task.assignee {
+            Assignee::Everyone => ChatId(task.origin_chat_id),
+            Assignee::User { id, .. } => {
+                let Ok(id) = i64::try_from(*id) else {
+                    error!(
+                        "assignee id does not fit Telegram chat id for task {}",
+                        task.id
+                    );
+                    continue;
+                };
+                ChatId(id)
+            }
+        };
+        let reminder = task.reminder.as_ref().expect("reminder was filtered");
+        let display_zone = task_display_zone(store, &task).await?;
+        let result = bot
+            .send_message(
+                destination,
+                task_reminder_message(&task, reminder, display_zone)?,
+            )
+            .parse_mode(ParseMode::Html)
+            .reply_markup(task_reminder_keyboard(&task))
+            .await;
+        let mut db = store.lock().await;
+        let Some(active) = find_task_mut(db.chat_mut(ChatId(task.origin_chat_id)), task.id) else {
+            continue;
+        };
+        if active.status != TaskStatus::Open {
+            continue;
+        }
+        let Some(active_reminder) = active.reminder.as_mut() else {
+            continue;
+        };
+        match result {
+            Ok(message) => {
+                active_reminder.sent_count = active_reminder.sent_count.saturating_add(1);
+                active_reminder.delivery_failed = false;
+                active_reminder.notifications.push(DeliveredMessage {
+                    chat_id: destination.0,
+                    message_id: message.id.0,
+                });
+                if active_reminder.notifications.len() > 30 {
+                    active_reminder.notifications.remove(0);
+                }
+                active_reminder.next_notification_at =
+                    Some(unix_now().saturating_add(retry_delay(active_reminder.sent_count)));
+            }
+            Err(error) => {
+                error!("failed to deliver reminder for task {}: {error}", task.id);
+                active_reminder.next_notification_at =
+                    if matches!(task.assignee, Assignee::User { .. }) {
+                        None
+                    } else {
+                        Some(unix_now().saturating_add(60))
+                    };
+                active_reminder.delivery_failed = matches!(task.assignee, Assignee::User { .. });
+                let notify_origin = matches!(task.assignee, Assignee::User { .. });
+                db.save().await?;
+                drop(db);
+                if notify_origin
+                    && let Err(notice_error) = bot
+                        .send_message(
+                            ChatId(task.origin_chat_id),
+                            format!(
+                                "I couldn't send the reminder to {}. They need to open a private chat with the bot and press Start.",
+                                assignee_label(&task.assignee)
+                            ),
+                        )
+                        .await
+                {
+                    error!("could not report private reminder failure: {notice_error}");
+                }
+                continue;
+            }
+        }
+        db.save().await?;
+    }
+    Ok(())
+}
+
+async fn remember_participant(
+    store: &SharedStore,
+    chat_id: ChatId,
+    user: &teloxide::types::User,
+    chat_title: Option<&str>,
+) -> Result<()> {
+    let name = [
+        user.first_name.as_str(),
+        user.last_name.as_deref().unwrap_or(""),
+    ]
+    .into_iter()
+    .filter(|part| !part.is_empty())
+    .collect::<Vec<_>>()
+    .join(" ");
+    let mut db = store.lock().await;
+    let chat = db.chat_mut(chat_id);
+    if let Some(title) = chat_title {
+        chat.title = Some(title.to_owned());
+    }
+    let participants = &mut chat.participants;
+    if let Some(participant) = participants
+        .iter_mut()
+        .find(|participant| participant.id == user.id.0)
+    {
+        participant.name = name;
+        participant.username = user.username.clone();
+    } else {
+        participants.push(Participant {
+            id: user.id.0,
+            name,
+            username: user.username.clone(),
+        });
+    }
+    db.save().await
+}
+
+async fn is_task_silent(store: &SharedStore, task: &Task, now: u64) -> Result<bool> {
+    let user_id = match &task.assignee {
+        Assignee::Everyone => task.creator_id,
+        Assignee::User { id, .. } => *id,
+    };
+    let settings = store.lock().await.settings(user_id);
+    let zone = time::parse_zone(&settings.time_zone)?;
+    let spans = settings
+        .silent_spans
+        .iter()
+        .map(|span| (span.from.clone(), span.until.clone()))
+        .collect::<Vec<_>>();
+    Ok(time::silent_until(now, &spans, zone)?.is_some())
+}
+
+fn retry_delay(sent_count: u8) -> u64 {
+    match sent_count {
+        0..=5 => 60,
+        6 => 5 * 60,
+        7 => 10 * 60,
+        8 => 15 * 60,
+        9 => 20 * 60,
+        _ => 30 * 60,
+    }
+}
+
+fn task_reminder_message(
+    task: &Task,
+    reminder: &Reminder,
+    display_zone: chrono_tz::Tz,
+) -> Result<String> {
+    let text = match &task.assignee {
+        Assignee::Everyone => "everyone in this chat",
+        Assignee::User { .. } => "you",
+    };
+    let title = escape_html(&task_title(task.display_name.as_deref(), &task.description));
+    Ok(format!(
+        "⏰ Reminder for {text}: <b>{title}</b>\nScheduled for {}.\nChoose Done or Snooze.",
+        time::format_local(reminder.due_at, display_zone)?
+    ))
+}
+
+async fn task_display_zone(store: &SharedStore, task: &Task) -> Result<chrono_tz::Tz> {
+    match &task.assignee {
+        Assignee::Everyone => Ok(time::parse_zone(&task.time_zone)?),
+        Assignee::User { id, .. } => {
+            let settings = store.lock().await.settings(*id);
+            Ok(time::parse_zone(&settings.time_zone)?)
+        }
+    }
+}
+
+fn task_reminder_keyboard(task: &Task) -> InlineKeyboardMarkup {
     InlineKeyboardMarkup::new(vec![vec![
-        button("Remove preset", "m:confirm-delete"),
-        button("Keep it", "m:keep-delete"),
+        button(
+            "Done",
+            format!("task:done:{}:{}", task.origin_chat_id, task.id),
+        ),
+        button(
+            "Snooze",
+            format!("task:snooze:{}:{}", task.origin_chat_id, task.id),
+        ),
     ]])
+}
+
+fn checked_name(input: &str) -> Result<String> {
+    let value = input.trim();
+    if value.is_empty() || value.chars().count() > 60 {
+        anyhow::bail!("enter a name between 1 and 60 characters")
+    } else {
+        Ok(value.to_string())
+    }
+}
+
+fn checked_description(input: &str) -> Result<String> {
+    let value = input.trim();
+    if value.is_empty() || value.chars().count() > 500 {
+        anyhow::bail!("enter a description between 1 and 500 characters")
+    } else {
+        Ok(value.to_string())
+    }
+}
+
+fn checked_time_spec(input: &str, recurring: bool) -> Result<String> {
+    let value = input.trim().to_ascii_lowercase();
+    match time::TimeSpec::parse(&value)? {
+        time::TimeSpec::Duration(_) if recurring => {
+            anyhow::bail!("recurring tasks require an absolute local-time specification")
+        }
+        _ => Ok(value),
+    }
+}
+
+async fn accept_input<T>(bot: &Bot, chat_id: ChatId, input: Result<T>) -> Result<Option<T>> {
+    match input {
+        Ok(value) => Ok(Some(value)),
+        Err(error) => {
+            bot.send_message(chat_id, error.to_string()).await?;
+            Ok(None)
+        }
+    }
+}
+
+fn shorten(value: &str, max_chars: usize) -> String {
+    let mut result = value.chars().take(max_chars).collect::<String>();
+    if value.chars().count() > max_chars {
+        result.pop();
+        result.push('…');
+    }
+    result
+}
+
+fn participant_label(participant: &Participant) -> String {
+    participant
+        .username
+        .as_ref()
+        .map(|username| format!("{} (@{username})", participant.name))
+        .unwrap_or_else(|| participant.name.clone())
+}
+
+fn button(text: impl Into<String>, data: impl Into<String>) -> InlineKeyboardButton {
+    InlineKeyboardButton::callback(text.into(), data.into())
+}
+
+fn parse_id(data: &str, prefix: &str) -> Option<u64> {
+    data.strip_prefix(prefix)?.parse().ok()
+}
+
+fn remaining(seconds: u64) -> String {
+    if seconds >= 86_400 {
+        format!("{}d {}h", seconds / 86_400, seconds % 86_400 / 3_600)
+    } else if seconds >= 3_600 {
+        format!("{}h {}m", seconds / 3_600, seconds % 3_600 / 60)
+    } else if seconds >= 60 {
+        format!("{}m", seconds / 60)
+    } else {
+        format!("{seconds}s")
+    }
+}
+
+fn escape_html(value: &str) -> String {
+    value
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+}
+
+trait EmptyFallback {
+    fn if_empty(self, fallback: &str) -> String;
+}
+
+impl EmptyFallback for String {
+    fn if_empty(self, fallback: &str) -> String {
+        if self.is_empty() {
+            fallback.into()
+        } else {
+            self
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn render_or_send(
+    bot: &Bot,
+    sessions: &SharedSessions,
+    key: SessionKey,
+    owner: UserId,
+    session: Option<Session>,
+    text: String,
+    markup: InlineKeyboardMarkup,
+    mode: Mode,
+) -> Result<()> {
+    if let Some(session) = session {
+        update_session(bot, sessions, key, session, text, markup, mode).await
+    } else {
+        let sent = bot
+            .send_message(ChatId(key.0), text)
+            .reply_markup(markup)
+            .await?;
+        insert_session(sessions, key, owner, sent.id, mode).await;
+        Ok(())
+    }
 }
 
 async fn update_session(
@@ -1516,7 +3450,7 @@ async fn update_session(
     Ok(())
 }
 
-async fn send_force_reply_prompt(
+async fn prompt(
     bot: &Bot,
     sessions: &SharedSessions,
     key: SessionKey,
@@ -1525,11 +3459,6 @@ async fn send_force_reply_prompt(
     mode: Mode,
 ) -> Result<()> {
     let old_message_id = session.message_id;
-    let owner = session.owner;
-    let clear_old_keyboard = matches!(
-        &session.mode,
-        Mode::ManageHome | Mode::EditMenu { .. } | Mode::RemindSpan { .. } | Mode::AddSpan { .. }
-    );
     let sent = bot
         .send_message(ChatId(key.0), text)
         .reply_markup(ForceReply::new())
@@ -1538,52 +3467,16 @@ async fn send_force_reply_prompt(
         key,
         Session {
             message_id: sent.id,
-            owner,
+            owner: session.owner,
             mode,
         },
     );
-    if clear_old_keyboard
-        && let Err(error) = bot
-            .edit_message_reply_markup(ChatId(key.0), old_message_id)
-            .reply_markup(InlineKeyboardMarkup::default())
-            .await
+    if let Err(error) = bot
+        .edit_message_reply_markup(ChatId(key.0), old_message_id)
+        .reply_markup(InlineKeyboardMarkup::default())
+        .await
     {
-        log::debug!("could not clear the previous reminder menu: {error}");
-    }
-    Ok(())
-}
-
-async fn send_session_prompt(
-    bot: &Bot,
-    sessions: &SharedSessions,
-    key: SessionKey,
-    session: Session,
-    text: String,
-    markup: InlineKeyboardMarkup,
-    mode: Mode,
-) -> Result<()> {
-    let old_message_id = session.message_id;
-    let owner = session.owner;
-    let had_keyboard = matches!(&session.mode, Mode::AddSpan { .. });
-    let sent = bot
-        .send_message(ChatId(key.0), text)
-        .reply_markup(markup)
-        .await?;
-    sessions.lock().await.insert(
-        key,
-        Session {
-            message_id: sent.id,
-            owner,
-            mode,
-        },
-    );
-    if had_keyboard
-        && let Err(error) = bot
-            .edit_message_reply_markup(ChatId(key.0), old_message_id)
-            .reply_markup(InlineKeyboardMarkup::default())
-            .await
-    {
-        log::debug!("could not clear the previous reminder prompt: {error}");
+        log::debug!("could not clear the previous menu: {error}");
     }
     Ok(())
 }
@@ -1594,9 +3487,13 @@ async fn finish_session(
     key: SessionKey,
     session: Session,
 ) -> Result<()> {
-    bot.edit_message_reply_markup(ChatId(key.0), session.message_id)
+    if let Err(error) = bot
+        .edit_message_reply_markup(ChatId(key.0), session.message_id)
         .reply_markup(InlineKeyboardMarkup::default())
-        .await?;
+        .await
+    {
+        log::debug!("could not clear the menu: {error}");
+    }
     sessions.lock().await.remove(&key);
     Ok(())
 }
@@ -1643,64 +3540,6 @@ async fn close_session(bot: &Bot, sessions: &SharedSessions, key: SessionKey) {
     }
 }
 
-async fn remember_participant(
-    store: &SharedStore,
-    chat_id: ChatId,
-    user: &teloxide::types::User,
-) -> Result<()> {
-    let name = [
-        user.first_name.as_str(),
-        user.last_name.as_deref().unwrap_or(""),
-    ]
-    .into_iter()
-    .filter(|part| !part.is_empty())
-    .collect::<Vec<_>>()
-    .join(" ");
-    let mut db = store.lock().await;
-    let participants = &mut db.chat_mut(chat_id).participants;
-    if let Some(participant) = participants.iter_mut().find(|p| p.id == user.id.0) {
-        participant.name = name;
-        participant.username = user.username.clone();
-    } else {
-        participants.push(Participant {
-            id: user.id.0,
-            name,
-            username: user.username.clone(),
-        });
-    }
-    db.save().await
-}
-
-async fn allocate_preset_id(store: &SharedStore, chat_id: ChatId) -> Result<u64> {
-    let mut db = store.lock().await;
-    let chat = db.chat_mut(chat_id);
-    let last_preset_id = chat
-        .presets
-        .iter()
-        .map(|preset| preset.id)
-        .max()
-        .unwrap_or(0)
-        .max(chat.next_preset_id);
-    let preset_id = last_preset_id
-        .checked_add(1)
-        .context("preset id space exhausted")?;
-    chat.next_preset_id = preset_id;
-    db.save().await?;
-    Ok(preset_id)
-}
-
-fn session_key(chat_id: ChatId, user_id: UserId) -> SessionKey {
-    (chat_id.0, user_id.0)
-}
-
-fn button(text: impl Into<String>, data: impl Into<String>) -> InlineKeyboardButton {
-    InlineKeyboardButton::callback(text.into(), data.into())
-}
-
-fn parse_id(data: &str, prefix: &str) -> Option<u64> {
-    data.strip_prefix(prefix)?.parse().ok()
-}
-
 async fn answer_invalid(bot: &Bot, query: &CallbackQuery) -> Result<()> {
     bot.answer_callback_query(query.id.clone())
         .text("That button is no longer valid")
@@ -1708,86 +3547,8 @@ async fn answer_invalid(bot: &Bot, query: &CallbackQuery) -> Result<()> {
     Ok(())
 }
 
-fn spans_text(spans: &[u64]) -> String {
-    if spans.is_empty() {
-        "none".into()
-    } else {
-        spans
-            .iter()
-            .map(|seconds| duration_label(*seconds))
-            .collect::<Vec<_>>()
-            .join(", ")
-    }
-}
-
-fn recipient_label(recipient: &Recipient) -> String {
-    match recipient {
-        Recipient::Everyone => "everyone in chat".into(),
-        Recipient::User { name, .. } => name.clone(),
-    }
-}
-
-fn participant_label(participant: &Participant) -> String {
-    participant
-        .username
-        .as_ref()
-        .map(|username| format!("{} (@{username})", participant.name))
-        .unwrap_or_else(|| participant.name.clone())
-}
-
-fn shorten(value: &str, max_chars: usize) -> String {
-    let mut result = value.chars().take(max_chars).collect::<String>();
-    if value.chars().count() > max_chars {
-        result.pop();
-        result.push('…');
-    }
-    result
-}
-
-fn escape_html(value: &str) -> String {
-    value
-        .replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&quot;")
-}
-
-fn relative_time(seconds: u64) -> String {
-    if seconds >= 86_400 {
-        format!("{}d {}h", seconds / 86_400, (seconds % 86_400) / 3_600)
-    } else if seconds >= 3_600 {
-        format!("{}h {}m", seconds / 3_600, (seconds % 3_600) / 60)
-    } else if seconds >= 60 {
-        format!("{}m", seconds / 60)
-    } else {
-        format!("{seconds}s")
-    }
-}
-
-fn utc_timestamp(timestamp: u64) -> String {
-    let days = (timestamp / 86_400) as i64;
-    let seconds = timestamp % 86_400;
-    let (year, month, day) = civil_from_days(days);
-    format!(
-        "{year:04}-{month:02}-{day:02} {:02}:{:02} UTC",
-        seconds / 3_600,
-        (seconds % 3_600) / 60
-    )
-}
-
-fn civil_from_days(days: i64) -> (i64, i64, i64) {
-    let z = days + 719_468;
-    let era = z.div_euclid(146_097);
-    let day_of_era = z - era * 146_097;
-    let year_of_era =
-        (day_of_era - day_of_era / 1_460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
-    let mut year = year_of_era + era * 400;
-    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
-    let month_prime = (5 * day_of_year + 2) / 153;
-    let day = day_of_year - (153 * month_prime + 2) / 5 + 1;
-    let month = month_prime + if month_prime < 10 { 3 } else { -9 };
-    year += i64::from(month <= 2);
-    (year, month, day)
+fn session_key(chat_id: ChatId, user_id: UserId) -> SessionKey {
+    (chat_id.0, user_id.0)
 }
 
 fn unix_now() -> u64 {
@@ -1799,14 +3560,14 @@ fn unix_now() -> u64 {
 
 async fn load_token(value: &str) -> Result<String> {
     let path = Path::new(value);
-    if path.exists() {
-        if let Ok(token) = tokio::fs::read_to_string(path).await {
-            let token = token.trim();
-            if token.is_empty() {
-                anyhow::bail!("token file is empty");
-            }
-            return Ok(token.to_string());
+    if path.exists()
+        && let Ok(token) = tokio::fs::read_to_string(path).await
+    {
+        let token = token.trim();
+        if token.is_empty() {
+            anyhow::bail!("token file is empty");
         }
+        return Ok(token.to_string());
     }
     Ok(value.to_string())
 }
@@ -1822,79 +3583,58 @@ fn init_logging(verbose: bool) {
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        civil_from_days, escape_html, is_acknowledgment_text, notification_chat_id,
-        parse_acknowledgment, relative_time, reminder_matches_acknowledgment_chat, utc_timestamp,
-    };
-    use crate::data::Recipient;
+    use super::{retry_delay, task_can_be_managed, task_title};
+    use crate::data::{Assignee, Task, TaskStatus};
     use teloxide::types::{ChatId, UserId};
 
-    #[test]
-    fn formats_utc_expiry_times() {
-        assert_eq!(utc_timestamp(0), "1970-01-01 00:00 UTC");
-        assert_eq!(utc_timestamp(1_735_689_600), "2025-01-01 00:00 UTC");
-        assert_eq!(civil_from_days(20_000), (2024, 10, 4));
+    fn task(assignee: Assignee) -> Task {
+        Task {
+            id: 1,
+            origin_chat_id: -100,
+            creator_id: 7,
+            assignee,
+            description: "Wash dishes".into(),
+            display_name: Some("Kitchen".into()),
+            status: TaskStatus::Open,
+            created_at: 1,
+            completed_at: None,
+            time_zone: "UTC".into(),
+            reminder: None,
+            recurring_id: None,
+            occurrence_key: None,
+        }
     }
 
     #[test]
-    fn formats_remaining_time_and_escapes_reminder_text() {
-        assert_eq!(relative_time(90_061), "1d 1h");
-        assert_eq!(relative_time(3_661), "1h 1m");
-        assert_eq!(escape_html("<a & \"b\">"), "&lt;a &amp; &quot;b&quot;&gt;");
+    fn retry_intervals_follow_the_specification() {
+        assert_eq!(retry_delay(1), 60);
+        assert_eq!(retry_delay(5), 60);
+        assert_eq!(retry_delay(6), 300);
+        assert_eq!(retry_delay(7), 600);
+        assert_eq!(retry_delay(9), 1_200);
+        assert_eq!(retry_delay(10), 1_800);
+        assert_eq!(retry_delay(200), 1_800);
     }
 
     #[test]
-    fn individual_reminders_go_to_private_chat_and_keep_origin_for_acknowledgment() {
-        let group = ChatId(-100123);
-        assert_eq!(
-            notification_chat_id(
-                group,
-                &Recipient::User {
-                    id: 456,
-                    name: "Alex".into()
-                }
-            )
-            .unwrap(),
-            ChatId(456)
-        );
-        assert_eq!(
-            notification_chat_id(group, &Recipient::Everyone).unwrap(),
-            group
-        );
-        assert_eq!(
-            parse_acknowledgment("ack:-100123:9", ChatId(456)),
-            Some((group, 9))
-        );
-        assert_eq!(parse_acknowledgment("ack:9", group), Some((group, 9)));
-    }
-
-    #[test]
-    fn text_acknowledgments_are_scoped_to_the_delivery_chat_and_recipient() {
-        let group = ChatId(-100123);
-        let target = UserId(456);
-        let individual = Recipient::User {
-            id: target.0,
+    fn task_permissions_follow_assignee_and_origin() {
+        let assigned = task(Assignee::User {
+            id: 42,
             name: "Alex".into(),
-        };
-        assert!(reminder_matches_acknowledgment_chat(
-            group,
-            &individual,
-            ChatId(456),
-            target
-        ));
-        assert!(!reminder_matches_acknowledgment_chat(
-            group,
-            &individual,
-            ChatId(456),
-            UserId(789)
-        ));
-        assert!(reminder_matches_acknowledgment_chat(
-            group,
-            &Recipient::Everyone,
-            group,
-            UserId(789)
-        ));
-        assert!(!is_acknowledgment_text("Okay"));
-        assert!(is_acknowledgment_text(" ok "));
+        });
+        assert!(task_can_be_managed(&assigned, ChatId(42), UserId(42)));
+        assert!(!task_can_be_managed(&assigned, ChatId(-100), UserId(7)));
+        let everyone = task(Assignee::Everyone);
+        assert!(task_can_be_managed(&everyone, ChatId(-100), UserId(42)));
+        assert!(!task_can_be_managed(&everyone, ChatId(-200), UserId(42)));
+    }
+
+    #[test]
+    fn task_title_includes_optional_source_name() {
+        assert_eq!(
+            task_title(Some("Kitchen"), "Wash dishes"),
+            "Kitchen: Wash dishes"
+        );
+        assert_eq!(task_title(None, "Wash dishes"), "Wash dishes");
     }
 }
