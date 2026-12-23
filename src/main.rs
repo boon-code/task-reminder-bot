@@ -59,6 +59,8 @@ enum Command {
     Tasks,
     #[command(description = "Revive a completed task")]
     Revive,
+    #[command(description = "Remove completed tasks past cleanup time")]
+    Cleanup,
     #[command(description = "Manage task templates")]
     Template,
     #[command(description = "Reschedule a task reminder")]
@@ -252,6 +254,14 @@ async fn command_handler(
         Command::Tasks => show_task_list(&bot, &store, &sessions, chat_id, user.id, None).await?,
         Command::Revive => {
             show_revive_list(&bot, &store, &sessions, chat_id, user.id, None).await?
+        }
+        Command::Cleanup => {
+            let removed = cleanup_completed_tasks(&store).await?;
+            bot.send_message(
+                chat_id,
+                format!("Removed {removed} completed task(s) past their cleanup time."),
+            )
+            .await?;
         }
         Command::Template => start_template_menu(&bot, &store, &sessions, chat_id, user.id).await?,
         Command::Reschedule => start_reschedule(&bot, &store, &sessions, chat_id, user.id).await?,
@@ -3201,11 +3211,12 @@ async fn generate_recurring_tasks(store: &SharedStore) -> Result<()> {
     Ok(())
 }
 
-async fn cleanup_completed_tasks(store: &SharedStore) -> Result<()> {
+async fn cleanup_completed_tasks(store: &SharedStore) -> Result<usize> {
     let now = unix_now();
     let mut db = store.lock().await;
     let user_settings = db.data.users.clone();
     let mut changed = false;
+    let mut removed = 0;
     for chat in db.data.chats.values_mut() {
         let mut keep = Vec::with_capacity(chat.tasks.len());
         for task in chat.tasks.drain(..) {
@@ -3236,6 +3247,7 @@ async fn cleanup_completed_tasks(store: &SharedStore) -> Result<()> {
                 keep.push(task);
             } else {
                 changed = true;
+                removed += 1;
             }
         }
         chat.tasks = keep;
@@ -3243,7 +3255,7 @@ async fn cleanup_completed_tasks(store: &SharedStore) -> Result<()> {
     if changed {
         db.save().await?;
     }
-    Ok(())
+    Ok(removed)
 }
 
 async fn deliver_due_reminders(bot: &Bot, store: &SharedStore) -> Result<()> {
