@@ -2148,7 +2148,6 @@ async fn show_task_list(
     let mut details = Vec::new();
     for task in tasks {
         let short_name = task.display_name.as_deref().filter(|name| !name.is_empty());
-        let title = short_name.unwrap_or(&task.description);
         let assignee = if chat_id.0 < 0 {
             format!(" — {}", assignee_label(&task.assignee))
         } else {
@@ -2172,7 +2171,7 @@ async fn show_task_list(
             TaskStatus::Completed => ("☑", "reopen"),
         };
         rows.push(vec![button(
-            shorten(&format!("{prefix} {title}{assignee}"), 60),
+            shorten(&format!("{prefix} {}{assignee}", task.description), 60),
             format!("task:{action}:{}:{}", task.origin_chat_id, task.id),
         )]);
         let origin = if chat_id.0 > 0 && task.origin_chat_id < 0 {
