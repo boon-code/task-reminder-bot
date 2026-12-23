@@ -288,7 +288,12 @@ fn resolve_local(local: NaiveDateTime, zone: Tz) -> DateTime<Utc> {
 pub(crate) fn silent_until(now: u64, spans: &[(String, String)], zone: Tz) -> Result<Option<u64>> {
     let parsed = spans
         .iter()
-        .map(|(from, until)| Ok((parse_local_rule(from)?, parse_local_rule(until)?)))
+        .map(|(from, until)| {
+            let from = parse_local_rule(from)?;
+            let mut until = parse_local_rule(until)?;
+            extend_same_period_overnight(&from, &mut until);
+            Ok((from, until))
+        })
         .collect::<Result<Vec<_>>>()?;
     let mut cursor = now;
     for _ in 0..parsed.len().saturating_add(1) {
@@ -310,6 +315,58 @@ pub(crate) fn silent_until(now: u64, spans: &[(String, String)], zone: Tz) -> Re
         cursor = latest_end;
     }
     Ok(Some(cursor))
+}
+
+fn extend_same_period_overnight(from: &LocalRule, until: &mut LocalRule) {
+    let same_period = matches!(
+        (from, &*until),
+        (
+            LocalRule::Weekly {
+                weekday: from_weekday,
+                ..
+            },
+            LocalRule::Weekly {
+                weekday: until_weekday,
+                ..
+            }
+        ) if from_weekday == until_weekday
+    ) || matches!(
+        (from, &*until),
+        (
+            LocalRule::Monthly { day: from_day, .. },
+            LocalRule::Monthly { day: until_day, .. }
+        ) if from_day == until_day
+    ) || matches!(
+        (from, &*until),
+        (
+            LocalRule::Yearly {
+                month: from_month,
+                day: from_day,
+                ..
+            },
+            LocalRule::Yearly {
+                month: until_month,
+                day: until_day,
+                ..
+            }
+        ) if from_month == until_month && from_day == until_day
+    );
+    if !same_period {
+        return;
+    }
+
+    let (from_time, from_day_offset) = rule_time_and_offset(from);
+    let (until_time, until_day_offset) = rule_time_and_offset(until);
+    if (until_day_offset, until_time) >= (from_day_offset, from_time) {
+        return;
+    }
+
+    match until {
+        LocalRule::Weekly { day_offset, .. }
+        | LocalRule::Monthly { day_offset, .. }
+        | LocalRule::Yearly { day_offset, .. } => *day_offset += 1,
+        LocalRule::Daily { .. } => {}
+    }
 }
 
 pub(crate) fn format_local(timestamp: u64, zone: Tz) -> Result<String> {
@@ -424,6 +481,43 @@ mod tests {
                 .unwrap()
                 .to_rfc3339(),
             "2024-01-02T07:00:00+00:00"
+        );
+    }
+
+    #[test]
+    fn same_weekday_weekly_silent_spans_end_the_next_morning() {
+        let vienna = parse_zone("Europe/Vienna").unwrap();
+        let spans = vec![
+            ("21:00".into(), "7:00".into()),
+            ("saturday, 21:00".into(), "saturday, 9:00".into()),
+            ("sunday, 21:00".into(), "sunday, 9:00".into()),
+        ];
+
+        let wednesday = chrono::DateTime::parse_from_rfc3339("2026-12-23T20:30:00+01:00")
+            .unwrap()
+            .timestamp() as u64;
+        assert_eq!(silent_until(wednesday, &spans, vienna).unwrap(), None);
+
+        let saturday_night = chrono::DateTime::parse_from_rfc3339("2026-12-26T22:00:00+01:00")
+            .unwrap()
+            .timestamp() as u64;
+        let sunday_morning = chrono::DateTime::parse_from_rfc3339("2026-12-27T09:00:00+01:00")
+            .unwrap()
+            .timestamp() as u64;
+        assert_eq!(
+            silent_until(saturday_night, &spans, vienna).unwrap(),
+            Some(sunday_morning)
+        );
+
+        let sunday_night = chrono::DateTime::parse_from_rfc3339("2026-12-27T22:00:00+01:00")
+            .unwrap()
+            .timestamp() as u64;
+        let monday_morning = chrono::DateTime::parse_from_rfc3339("2026-12-28T09:00:00+01:00")
+            .unwrap()
+            .timestamp() as u64;
+        assert_eq!(
+            silent_until(sunday_night, &spans, vienna).unwrap(),
+            Some(monday_morning)
         );
     }
 
