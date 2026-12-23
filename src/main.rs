@@ -57,6 +57,8 @@ enum Command {
     New,
     #[command(description = "Show tasks")]
     Tasks,
+    #[command(description = "Revive a completed task")]
+    Revive,
     #[command(description = "Manage task templates")]
     Template,
     #[command(description = "Reschedule a task reminder")]
@@ -147,6 +149,7 @@ enum Mode {
     ManageTimeZone,
     ManageCleanupTime,
     TaskList,
+    ReviveList,
     RescheduleSelection,
     SnoozeSelect {
         origin_chat_id: i64,
@@ -247,6 +250,9 @@ async fn command_handler(
     match command {
         Command::New => start_new(&bot, &sessions, chat_id, user.id).await?,
         Command::Tasks => show_task_list(&bot, &store, &sessions, chat_id, user.id, None).await?,
+        Command::Revive => {
+            show_revive_list(&bot, &store, &sessions, chat_id, user.id, None).await?
+        }
         Command::Template => start_template_menu(&bot, &store, &sessions, chat_id, user.id).await?,
         Command::Reschedule => start_reschedule(&bot, &store, &sessions, chat_id, user.id).await?,
         Command::Reoccur => start_recurring_menu(&bot, &store, &sessions, chat_id, user.id).await?,
@@ -683,6 +689,7 @@ async fn text_handler(
         Mode::ManageRemoveReschedule
         | Mode::ManageRemoveSilent
         | Mode::TaskList
+        | Mode::ReviveList
         | Mode::RescheduleSelection
         | Mode::NewStart
         | Mode::NewTemplates { .. }
@@ -743,12 +750,17 @@ async fn callback_handler(
                     })
                     .await?;
                 let session = sessions.lock().await.get(&key).cloned();
-                if changed
-                    && session.as_ref().is_some_and(|session| {
-                        session.message_id == message_id && matches!(&session.mode, Mode::TaskList)
-                    })
-                {
+                let refresh_tasks = session.as_ref().is_some_and(|session| {
+                    session.message_id == message_id && matches!(&session.mode, Mode::TaskList)
+                });
+                let refresh_revive = session.as_ref().is_some_and(|session| {
+                    session.message_id == message_id && matches!(&session.mode, Mode::ReviveList)
+                });
+                if changed && refresh_tasks {
                     show_task_list(&bot, &store, &sessions, chat_id, query.from.id, session)
+                        .await?;
+                } else if changed && refresh_revive {
+                    show_revive_list(&bot, &store, &sessions, chat_id, query.from.id, session)
                         .await?;
                 } else if changed {
                     bot.edit_message_text(chat_id, message_id, "Task status updated.")
@@ -1231,7 +1243,7 @@ async fn callback_handler(
             bot.answer_callback_query(query.id).await?;
             show_manage_home(&bot, &store, &sessions, key, query.from.id, Some(session)).await?;
         }
-        (Mode::TaskList, "tasks:close") => {
+        (Mode::TaskList | Mode::ReviveList, "tasks:close") => {
             bot.answer_callback_query(query.id).await?;
             finish_session(&bot, &sessions, key, session).await?;
         }
@@ -2092,7 +2104,7 @@ async fn show_task_list(
     user_id: UserId,
     session: Option<Session>,
 ) -> Result<()> {
-    let (tasks, group_titles) = {
+    let (mut tasks, group_titles) = {
         let db = store.lock().await;
         let tasks = visible_tasks(&db.data, chat_id, user_id);
         let group_titles = tasks
@@ -2108,6 +2120,7 @@ async fn show_task_list(
             .collect::<HashMap<_, _>>();
         (tasks, group_titles)
     };
+    sort_completed_first(&mut tasks);
     if tasks.is_empty() {
         let text = "There are no tasks here.";
         if let Some(session) = session {
@@ -2145,7 +2158,8 @@ async fn show_task_list(
     let zone = time::parse_zone(&settings.time_zone)?;
     let now = unix_now();
     let mut rows = Vec::new();
-    let mut details = Vec::new();
+    let mut completed_details = Vec::new();
+    let mut active_details = Vec::new();
     for task in tasks {
         let short_name = task.display_name.as_deref().filter(|name| !name.is_empty());
         let assignee = if chat_id.0 < 0 {
@@ -2170,10 +2184,12 @@ async fn show_task_list(
             TaskStatus::Open => ("☐", "done"),
             TaskStatus::Completed => ("☑", "reopen"),
         };
-        rows.push(vec![button(
-            shorten(&format!("{prefix} {}{assignee}", task.description), 60),
-            format!("task:{action}:{}:{}", task.origin_chat_id, task.id),
-        )]);
+        if task.status == TaskStatus::Open {
+            rows.push(vec![button(
+                shorten(&format!("{prefix} {}{assignee}", task.description), 60),
+                format!("task:{action}:{}:{}", task.origin_chat_id, task.id),
+            )]);
+        }
         let origin = if chat_id.0 > 0 && task.origin_chat_id < 0 {
             format!(
                 " [{}]",
@@ -2184,20 +2200,32 @@ async fn show_task_list(
         } else {
             String::new()
         };
-        details.push(task_list_entry(
+        let detail = task_list_entry(
             prefix,
             short_name,
             &task.description,
             &assignee,
             &origin,
             reminder.as_deref(),
-        ));
+        );
+        if task.status == TaskStatus::Completed {
+            completed_details.push(detail);
+        } else {
+            active_details.push(detail);
+        }
     }
     if chat_id.0 < 0 {
         rows.push(vec![button("Reschedule a reminder", "tasks:reschedule")]);
     }
     rows.push(vec![button("Done", "tasks:close")]);
-    let text = format!("Tasks:\n{}", details.join("\n"));
+    let mut sections = Vec::new();
+    if !completed_details.is_empty() {
+        sections.push(format!("Completed:\n{}", completed_details.join("\n")));
+    }
+    if !active_details.is_empty() {
+        sections.push(format!("Active:\n{}", active_details.join("\n")));
+    }
+    let text = format!("Tasks:\n{}", sections.join("\n\n"));
     let key = session_key(chat_id, user_id);
     if let Some(session) = session {
         update_session(
@@ -2216,6 +2244,93 @@ async fn show_task_list(
             .reply_markup(InlineKeyboardMarkup::new(rows))
             .await?;
         insert_session(sessions, key, user_id, sent.id, Mode::TaskList).await;
+        Ok(())
+    }
+}
+
+async fn show_revive_list(
+    bot: &Bot,
+    store: &SharedStore,
+    sessions: &SharedSessions,
+    chat_id: ChatId,
+    user_id: UserId,
+    session: Option<Session>,
+) -> Result<()> {
+    let (tasks, group_titles) = {
+        let db = store.lock().await;
+        let tasks = visible_tasks(&db.data, chat_id, user_id)
+            .into_iter()
+            .filter(|task| task.status == TaskStatus::Completed)
+            .collect::<Vec<_>>();
+        let group_titles = tasks
+            .iter()
+            .filter(|task| task.origin_chat_id < 0)
+            .map(|task| {
+                let title = db
+                    .chat(ChatId(task.origin_chat_id))
+                    .title
+                    .unwrap_or_else(|| format!("group {}", task.origin_chat_id));
+                (task.origin_chat_id, title)
+            })
+            .collect::<HashMap<_, _>>();
+        (tasks, group_titles)
+    };
+
+    let mut rows = Vec::new();
+    let mut details = Vec::new();
+    for task in tasks {
+        let assignee = if chat_id.0 < 0 {
+            format!(" — {}", assignee_label(&task.assignee))
+        } else {
+            String::new()
+        };
+        let origin = if chat_id.0 > 0 && task.origin_chat_id < 0 {
+            format!(
+                " [{}]",
+                group_titles
+                    .get(&task.origin_chat_id)
+                    .expect("group title was collected for every group task")
+            )
+        } else {
+            String::new()
+        };
+        rows.push(vec![button(
+            shorten(&format!("{}{}", task.description, assignee), 60),
+            format!("task:reopen:{}:{}", task.origin_chat_id, task.id),
+        )]);
+        details.push(task_list_entry(
+            "☑",
+            task.display_name.as_deref(),
+            &task.description,
+            &assignee,
+            &origin,
+            None,
+        ));
+    }
+    rows.push(vec![button("Done", "tasks:close")]);
+    let text = if details.is_empty() {
+        "There are no completed tasks here.".to_string()
+    } else {
+        format!("Completed tasks:\n{}", details.join("\n"))
+    };
+    let key = session_key(chat_id, user_id);
+    if let Some(session) = session {
+        update_session(
+            bot,
+            sessions,
+            key,
+            session,
+            text,
+            InlineKeyboardMarkup::new(rows),
+            Mode::ReviveList,
+        )
+        .await
+    } else {
+        let sent = bot
+            .send_message(chat_id, text)
+            .reply_markup(InlineKeyboardMarkup::new(rows))
+            .await?;
+        insert_session(sessions, key, user_id, sent.id, Mode::ReviveList).await;
         Ok(())
     }
 }
@@ -2528,6 +2643,16 @@ fn visible_tasks(data: &Database, chat_id: ChatId, user_id: UserId) -> Vec<Task>
         )
     });
     tasks
+}
+
+fn sort_completed_first(tasks: &mut [Task]) {
+    tasks.sort_by_key(|task| {
+        (
+            task.status != TaskStatus::Completed,
+            task.reminder.is_none(),
+            task.id,
+        )
+    });
 }
 
 async fn get_task(store: &SharedStore, origin_chat_id: i64, task_id: u64) -> Option<Task> {
@@ -3628,7 +3753,9 @@ fn init_logging(verbose: bool) {
 
 #[cfg(test)]
 mod tests {
-    use super::{retry_delay, task_can_be_managed, task_list_entry, task_title};
+    use super::{
+        retry_delay, sort_completed_first, task_can_be_managed, task_list_entry, task_title,
+    };
     use crate::data::{Assignee, Task, TaskStatus};
     use teloxide::types::{ChatId, UserId};
 
@@ -3700,5 +3827,20 @@ mod tests {
             task_list_entry("☑", None, "Wash dishes", "", "", None),
             "☑ Wash dishes"
         );
+    }
+
+    #[test]
+    fn task_list_order_puts_completed_tasks_before_active_tasks() {
+        let mut active = task(Assignee::Everyone);
+        active.id = 1;
+        let mut completed = task(Assignee::Everyone);
+        completed.id = 2;
+        completed.status = TaskStatus::Completed;
+        let mut tasks = vec![active, completed];
+
+        sort_completed_first(&mut tasks);
+
+        assert_eq!(tasks[0].status, TaskStatus::Completed);
+        assert_eq!(tasks[1].status, TaskStatus::Open);
     }
 }
