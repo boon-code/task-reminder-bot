@@ -5,18 +5,22 @@
 ## Definitions
 
 - Task
-  - Has a short name and a description
-  - Is open (pending) or ticked off
-  - Can be cleaned up (removed) from the database
-  - Either created manually in /new or automatically (see Reoccurring task)
+  - Has a description and may show the short name of its source template
+  - Is open (pending) or completed
+  - Completed tasks can be reopened and are removed from the database at the user's configured cleanup time
+  - Either created manually in /new or automatically (see Recurring task)
   - It can be either assigned to a single person (in the group chat) or the group chat (everybody)
-    - In the direct chat with the bot, these two options are the same (skip the step as the behavior is the same). Choose how to represent this in the
-      database however it is easier to handle.
+    - In a direct chat with the bot, the task is personal and assigned to that user (skip the assignee step).
 
-- Reoccurring task
-  - Automatically rescheduled every day / week at a specific time (and weekday)
-    - Mind users time zone and daylight saving settings
-  - Automatically added / refreshed on the task list by the periodic handler
+- Recurring task
+  - A separate definition automatically creates ordinary task instances at a specific local time:
+    - Every day for a time-only rule
+    - Every week for a weekday and time
+    - Every month for a day-of-month and time
+    - Every year for a day-and-month and time
+  - Recurrence rules use the definition owner's time zone and daylight-saving settings.
+  - Generated tasks behave like manually created tasks. After downtime, skip missed occurrences and create the next future occurrence; do not create duplicates.
+  - The user-facing menu/command to create or edit recurring definitions is deferred.
 
 - Silent time spans (STS)
   - During these time spans, reminders are delayed until the user is not in any configured STS
@@ -34,9 +38,10 @@
   - After the time span expired / current time exceeded the set time, reminder messages shall be sent
     - either to a specific person in the direct chat with the chat bot
     - or to the group
-  - Messages shall be repeated starting with every minute (5 times) and then gradually larger delays up to a delay of 30 minutes until they are either
-    approved or re-scheduled.
-  - When rescheduling, either a predefined time span can be used or a custom one
+  - Reminder messages have `Done` and `Snooze` buttons. `Done` completes the task; `Snooze` reschedules only its reminder.
+  - A text reply of `OK` to a reminder is equivalent to `Done`.
+  - Repeat five times at one-minute intervals, then at 5, 10, 15, 20, and 30-minute intervals, repeating every 30 minutes until Done, Snooze, or task completion.
+  - Snooze offers predefined rescheduling settings or a custom time, and starts a new reminder cycle.
 
 - Time formats:
   - Allow to enter time spans in minutes, hours and days (all converted to lowercase):
@@ -44,26 +49,30 @@
     - hours: 1h, 1 hour, 1 h, ...
     - days: 1d, 1 d, 1 day, 2 days, ...
   - Absolute time (all text is converted to lower case)
-    - A simple time 8:30 is treated as 8:30 this day, if the current time < simple time, or the next day otherwise.
-    - weekday + time: e.g. mo, 8:30 means every Monday at 8:30
+    - For a one-off reminder, a simple time 8:30 is treated as 8:30 this day if the current time < simple time, or the next day otherwise.
+    - For a one-off reminder, weekday + time (e.g. mo, 8:30) means the next matching weekday and time. For a recurring definition, it means every matching weekday at that time.
       - Also allow `mondays, 8:30`, `monday, 08:30`, `tuesday, 22:30`, `wednesday, 24:00`, `friday, 00:00`
-    - day of the month + time, 22, 8:30 -> 22. of the current month (if it is in the future, otherwise the next month):
+    - For a one-off reminder, day of the month + time (22, 8:30) means the next matching day of this or the next month. For a recurring definition, it means that day every month:
       - 22, 8:30 on the 22.10. at 8:30 means 22.11 at 8:30
       - 22, 8:30 on the 22.10. at 8:29 means 22.10 at 8:30
-    - day and month + time: 22.10, 8:30
-  - Interpret all entered time in the user defined time zone and internally convert it to UTC (when storing information in a database, etc.)
+    - For a one-off reminder, day and month + time (22.10, 8:30) means the next matching date. For a recurring definition, it means that date every year.
+    - A recurring definition cannot use minute or hour durations.
+  - Each user has a configurable IANA time zone, defaulting to UTC. Resolve entered absolute times in the creator's time zone and retain that local time and zone; convert instants to UTC for scheduling. Use the assignee's zone for assigned-person reminders and silent spans, and the creator's zone for group/everyone reminders. Display times in the viewer's zone.
+  - For a daylight-saving gap, advance to the next valid time; for a repeated local time, choose the earlier occurrence.
 
 - Template
   - Short name (displayed)
   - Description: Will be mentioned in reminder messages and the tasks list
-  - List of predefined reminder time settings
+  - Optional list of suggested reminder time settings; the user may choose a different time when creating a task
   - Optional: a predefined user that will automatically selected in /new without asking
+  - Templates belong to the chat where they are managed.
 
 ## Commands
 
 ### /new
 
 Show a menu to allow to create a new task:
+- The first menu choice determines whether the task has a reminder.
 - from a template with reminders enabled
   1. Choose a template from a menu (show the short name)
   2. Select an assignee for the task: 
@@ -102,6 +111,10 @@ Tasks can be ticked off by pressing the button with the description and potentia
 Indicate tasks with a reminder using the emoji ⏰ (and write the time and duration until it expires).
 Also show the short name if it was set (template), otherwise only show the description.
 
+In a group, show only tasks created in that group, including tasks assigned to any person or everyone. In a private chat, show the user's personal tasks and tasks assigned to them across all groups, indicating the group and omitting the assignee.
+
+Completed tasks shall remain visible so they can be reopened until cleanup at the configured local cleanup time.
+
 The last button shall be `Cancel`.
 
 ### /template
@@ -130,10 +143,10 @@ Otherwise, if a template entry is selected, go to the "edit" menu.
 
 ### /reschedule
 
-Allow to adjust the reminder of a task:
+Allow to adjust only the reminder of a task:
 - Show all active tasks with a reminder
-- Allow to select a predefined rescheduling time or enter a custom value relative to the current time (time span / time)
-- 
+- Allow to select a predefined rescheduling time or enter a custom relative or absolute time
+- Rescheduling starts a new reminder cycle and does not change the task or a recurring-task definition.
 
 ### /manage
 
@@ -146,11 +159,35 @@ Menu:
   - Show current time-spans
   - Add time spans for STS (first ask "from" and then "until").
   - Remove STS
-- timezone and daylight saving (if it can't be auto-detected)
+- Configure the user's IANA time zone (default UTC) and daylight-saving behavior
+- Configure the local cleanup time for completed tasks (default 00:00)
+
+### /reoccur
+
+Shows a menu with a list of re-occurring tasks (short name) and a button to create a reoccurring task.
+
+Create:
+1. Enter short name
+2. Enter a description
+3. Enter a time specification, one of:
+   - Time, f.e. 8:00 -> every day at 8:00
+   - weekday, time -> f.e. every Monday at 8:00
+   - day of the month, time -> f.e. 21, 8:00, every month on the 21st day.
+   - day, month and time -> f.e. 21.10, 8:00 -> every year on the 21 October
+4. Assign a user
+5. Enter the "edit" menu for reoccurring tasks
+
+Afterwards enter the "edit" menu for reoccurring tasks, which is also entered when selecting an existing re-occurring task.
+
+"edit" reoccurring tasks:
+- Change the short name
+- Change the description
+- Change the time specification
+- Change the assignee
 
 ## Cross-cutting concerns
 
-- Allow to cancel most inputs via a button. Also cancel operations if an empty message "" is sent.
+- Allow to cancel most inputs via a button. Whitespace-only input cancels the active dialog.
 
 - Invalid inputs:
   - Let the user repeat the input or cancel (e.g. via a button if possible)
@@ -160,28 +197,22 @@ Menu:
   - In addition, also allow to simply send a message with the custom value instead of pressing the button for entering a custom value first
 
 - Time representation
-  - Internally, all time information shall be stored in UTC
-  - Time information shall be converted to the users settings (timezone, daylight saving) on the fly:
-    - Either auto-detect the needed offset (e.g. timezone and daylight saving settings I assume)
-    - Alternatively, allow the user to configure this
+  - Store event instants in UTC and retain the local-time description/rule and time zone needed for recurrence and display.
+  - Each user's time zone is configurable and defaults to UTC.
 
-- Absolute time should be interpreted in the users time zone (consider daylight saving!) if possible.
-  - check if this can be detected somehow
-  - alternatively allow to configure this per user
+- Absolute time is interpreted in the creator's configured time zone, considering daylight saving.
 
 - A user can manage all topics that concern him in a direct chat with the bot
-  - If the /tasks task list is opened, it shall show all tasks from the direct chat and all group chats
-  - If a task was created in a group chat, it shall be indicated in the /tasks list when chatting directly with the bot.
-  - In the group chat, /tasks shall only show the tasks that have been created by this group (but for all people, indicating the assignee).
+  - If the /tasks task list is opened, it shall show the user's personal tasks and tasks assigned to them from all group chats.
+  - In the group chat, /tasks shall only show tasks created by this group, for all assignees, indicating the assignee.
   - In the direct chat:
     - The group shall be indicated for tasks that belong to a group.
-    - No indication of the assignee is needed here, as only tasks of the person directly chatting with the bot shall be shown here.
+    - No assignee indication is needed.
 
 Task list:
-- Ticked off items:
-  - shall be visible to allow to "revive" them
-  - shall be removed at night (everything that has been ticked off before 00:00 shall be removed afterwards)
-    - in the periodic handler
+- Completed items shall be visible to allow reopening them.
+- They shall be removed at the configured local cleanup time (default 00:00): use the creator's setting for group tasks and the owner's setting for private tasks.
+  - in the periodic handler
 - Tasks can be assigned to a specific person in the chat or the entire group
   - Indicate next to the task who is responsible for it in the group chat.
   - Tasks can be ticked of in an interactive menu /tasks
@@ -195,3 +226,5 @@ Reminders:
 Periodic handler
 - Run the handler after start-up
 - Run the handler periodically
+- Clean up completed tasks at each user's configured local cleanup time.
+- Generate only the next future recurring occurrence after downtime; do not create missed occurrences.
