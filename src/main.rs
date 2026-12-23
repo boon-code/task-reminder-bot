@@ -3068,7 +3068,12 @@ async fn start_reschedule_with_session(
 }
 
 async fn periodic_handler(bot: Bot, store: SharedStore) {
+    log::debug!(
+        "periodic task handler started with a {} second interval",
+        PERIODIC_INTERVAL_SECONDS
+    );
     loop {
+        log::debug!("starting periodic task tick");
         if let Err(error) = periodic_tick(&bot, &store).await {
             error!("periodic task handler failed: {error:#}");
         }
@@ -3105,8 +3110,11 @@ async fn reconcile_recurring_after_startup(store: &SharedStore) -> Result<()> {
 }
 
 async fn periodic_tick(bot: &Bot, store: &SharedStore) -> Result<()> {
+    log::debug!("periodic tick: generating recurring tasks");
     generate_recurring_tasks(store).await?;
+    log::debug!("periodic tick: cleaning completed tasks");
     cleanup_completed_tasks(store).await?;
+    log::debug!("periodic tick: delivering due reminders");
     deliver_due_reminders(bot, store).await
 }
 
@@ -3240,6 +3248,7 @@ async fn cleanup_completed_tasks(store: &SharedStore) -> Result<()> {
 
 async fn deliver_due_reminders(bot: &Bot, store: &SharedStore) -> Result<()> {
     let now = unix_now();
+    log::debug!("checking for due reminders at {now}");
     let due = {
         let db = store.lock().await;
         db.data
@@ -3256,8 +3265,13 @@ async fn deliver_due_reminders(bot: &Bot, store: &SharedStore) -> Result<()> {
             })
             .collect::<Vec<_>>()
     };
+    log::debug!("found {} due reminder(s)", due.len());
     for task in due {
         if is_task_silent(store, &task, now).await? {
+            log::debug!(
+                "deferring reminder for task {} because the assignee is in silent time",
+                task.id
+            );
             continue;
         }
         let destination = match &task.assignee {
@@ -3275,6 +3289,11 @@ async fn deliver_due_reminders(bot: &Bot, store: &SharedStore) -> Result<()> {
         };
         let reminder = task.reminder.as_ref().expect("reminder was filtered");
         let display_zone = task_display_zone(store, &task).await?;
+        log::debug!(
+            "attempting reminder delivery for task {} to chat {}",
+            task.id,
+            destination.0
+        );
         let result = bot
             .send_message(
                 destination,
@@ -3285,12 +3304,24 @@ async fn deliver_due_reminders(bot: &Bot, store: &SharedStore) -> Result<()> {
             .await;
         let mut db = store.lock().await;
         let Some(active) = find_task_mut(db.chat_mut(ChatId(task.origin_chat_id)), task.id) else {
+            log::debug!(
+                "task {} was removed before its reminder delivery could be recorded",
+                task.id
+            );
             continue;
         };
         if active.status != TaskStatus::Open {
+            log::debug!(
+                "task {} is no longer open; not recording its reminder delivery",
+                task.id
+            );
             continue;
         }
         let Some(active_reminder) = active.reminder.as_mut() else {
+            log::debug!(
+                "task {} no longer has a reminder; not recording its delivery",
+                task.id
+            );
             continue;
         };
         match result {
@@ -3306,9 +3337,18 @@ async fn deliver_due_reminders(bot: &Bot, store: &SharedStore) -> Result<()> {
                 }
                 active_reminder.next_notification_at =
                     Some(unix_now().saturating_add(retry_delay(active_reminder.sent_count)));
+                log::debug!(
+                    "delivered reminder for task {} as message {}; next attempt at {:?}",
+                    task.id,
+                    message.id.0,
+                    active_reminder.next_notification_at
+                );
             }
             Err(error) => {
-                error!("failed to deliver reminder for task {}: {error}", task.id);
+                error!(
+                    "failed to deliver reminder for task {} to chat {}: {error}",
+                    task.id, destination.0
+                );
                 active_reminder.next_notification_at =
                     if matches!(task.assignee, Assignee::User { .. }) {
                         None
@@ -3317,6 +3357,12 @@ async fn deliver_due_reminders(bot: &Bot, store: &SharedStore) -> Result<()> {
                     };
                 active_reminder.delivery_failed = matches!(task.assignee, Assignee::User { .. });
                 let notify_origin = matches!(task.assignee, Assignee::User { .. });
+                log::debug!(
+                    "reminder delivery failure state for task {}: next attempt at {:?}, delivery_failed={}",
+                    task.id,
+                    active_reminder.next_notification_at,
+                    active_reminder.delivery_failed
+                );
                 db.save().await?;
                 drop(db);
                 if notify_origin
