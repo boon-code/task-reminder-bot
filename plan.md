@@ -9,11 +9,12 @@ snoozing are separate actions.
 ## Confirmed product decisions
 
 - Replace `/remind`, `/show`, and `/cancel` with `/new`, `/tasks`, `/template`,
-  and `/reschedule`. Keep `/start`. `/manage` becomes a private-chat-only user
-  settings menu. Do not retain aliases for the old commands.
-- A task has a description and may show the short name of its source template.
-  Directly created tasks need no separate short name. The creation confirmation
-  is a summary, not another task field.
+  `/reschedule`, and `/reoccur`. Keep `/start`. `/manage` becomes a
+  private-chat-only user settings menu. Do not retain aliases for the old
+  commands.
+- A task has a description and may show the short name of its source template
+  or recurring definition. Directly created tasks need no separate short name.
+  The creation confirmation is a summary, not another task field.
 - In a group, `/new` creates a task for that group, assigned to everyone or one
   group member. In a private chat, it creates a personal task. Group `/tasks`
   shows every task created in that group only; private `/tasks` aggregates the
@@ -37,13 +38,15 @@ snoozing are separate actions.
   use increasing delays up to 30 minutes (5, 10, 15, 20, then 30 minutes,
   repeating every 30 minutes) until Done, Snooze, or task completion.
 - A recurring-task definition is separate from generated tasks. It stores the
-  recurrence settings and creates ordinary task instances; generated instances
-  behave exactly like other tasks. Recurrence supports time-of-day daily,
-  weekday weekly, day-of-month monthly, and day-and-month yearly rules. It is
-  interpreted in the definition owner's time zone. At startup, skip missed
-  instances and schedule the next future occurrence; prevent duplicate
-  instances for an occurrence. The recurrence creation/edit menu is deferred
-  for later definition.
+  short name, description, recurrence settings, and assignee. `/reoccur`
+  creates definitions by asking for those fields, then opens an edit menu for
+  changing the short name, description, time specification, and assignee.
+  Generated task instances behave like ordinary tasks and use the recurring
+  definition's short name. Recurrence supports time-of-day daily, weekday
+  weekly, day-of-month monthly, and day-and-month yearly rules. It is
+  interpreted in the definition owner's time zone. The occurrence time is the
+  task's scheduled time. At startup, skip missed instances and schedule the
+  next future occurrence; prevent duplicate instances for an occurrence.
 - Each user has a configurable IANA time zone, defaulting to UTC. Resolve
   entered absolute times in the creator's configured zone and save the zone
   with the task; retain the local-time description/rule as well as computed UTC
@@ -86,13 +89,14 @@ do not convert the current reminder data.
   settings, and optional default group participant.
 - **Task:** origin chat, optional template reference/short name, description,
   creator, assignee (`Everyone` or a user), open/completed state, creation and
-  completion instants, saved time-zone context, and optional reminder
+  completion instants, optional source display short name (from a template or
+  recurring definition), saved time-zone context, and optional reminder
   schedule/delivery state.
 - **Recurring definition:** recurrence rule in local time, owner/time zone,
-  task description/template and assignee details, optional reminder settings,
-  and a key for the last generated occurrence. Generated tasks reference their
-  definition and occurrence key for deduplication but otherwise have normal
-  task lifecycle.
+  short name, task description, assignee, and a key for the last generated
+  occurrence. The recurrence time supplies each generated task's scheduled
+  time. Generated tasks reference their definition and occurrence key for
+  deduplication but otherwise have normal task lifecycle.
 - Store event instants in UTC. Retain the local time/rule and zone needed to
   render or calculate future occurrences. Add schema versioning or an
   equivalent explicit fresh-schema boundary; do not migrate old records.
@@ -141,6 +145,8 @@ do not convert the current reminder data.
    - Show assignees in groups, group origin in private chats, reminder status
      and local time/remaining duration, and completed tasks with a reopen
      action.
+   - Add the final `Cancel` button to close the task-list menu; it does not
+     cancel a task or reminder.
    - Add Done/reopen behavior and cleanup after each applicable local cleanup
      time.
 5. **Reminder scheduling and rescheduling**
@@ -152,22 +158,21 @@ do not convert the current reminder data.
    - Implement `/reschedule` and the Snooze custom/predefined time flow;
      rescheduling resets only that task's reminder cycle.
 6. **Recurring task generation**
+   - Implement `/reoccur` to list definitions by short name, create new ones,
+     and enter an edit menu after creation or selection. Support changing the
+     short name, description, local time specification, and assignee.
    - Add recurring-definition storage and periodic generation of ordinary
      task instances, including startup reconciliation, future-only behavior
      after downtime, and occurrence deduplication.
-   - Keep user-facing creation/editing of recurring definitions out of scope
-     until its separate menu/command is specified.
 7. **Command and end-to-end verification**
-   - Register only `/start`, `/new`, `/tasks`, `/template`, `/reschedule`, and
-     `/manage`.
+   - Register `/start`, `/new`, `/tasks`, `/template`, `/reschedule`,
+     `/reoccur`, and `/manage`.
    - Verify behavior in group and private chats, multiple groups, assigned and
      everyone tasks, snoozing, text `OK`, time zones, silent periods, cleanup,
      and restart/reconciliation.
 
 ## Deferred or intentionally out of scope
 
-- The user-facing menu/command for creating and editing recurring-task
-  definitions; only its model and automatic generation are planned now.
 - Any independent command to delete active tasks/reminders. Completion and
   snoozing cover the normal lifecycle; a delete operation can be specified
   later.
