@@ -256,12 +256,9 @@ async fn command_handler(
             show_revive_list(&bot, &store, &sessions, chat_id, user.id, None).await?
         }
         Command::Cleanup => {
-            let removed = cleanup_completed_tasks(&store).await?;
-            bot.send_message(
-                chat_id,
-                format!("Removed {removed} completed task(s) past their cleanup time."),
-            )
-            .await?;
+            let removed = cleanup_completed_tasks(&store, CleanupMode::Manual).await?;
+            bot.send_message(chat_id, format!("Removed {removed} completed task(s)."))
+                .await?;
         }
         Command::Template => start_template_menu(&bot, &store, &sessions, chat_id, user.id).await?,
         Command::Reschedule => start_reschedule(&bot, &store, &sessions, chat_id, user.id).await?,
@@ -3123,7 +3120,7 @@ async fn periodic_tick(bot: &Bot, store: &SharedStore) -> Result<()> {
     log::debug!("periodic tick: generating recurring tasks");
     generate_recurring_tasks(store).await?;
     log::debug!("periodic tick: cleaning completed tasks");
-    cleanup_completed_tasks(store).await?;
+    cleanup_completed_tasks(store, CleanupMode::Scheduled).await?;
     log::debug!("periodic tick: delivering due reminders");
     deliver_due_reminders(bot, store).await
 }
@@ -3211,7 +3208,13 @@ async fn generate_recurring_tasks(store: &SharedStore) -> Result<()> {
     Ok(())
 }
 
-async fn cleanup_completed_tasks(store: &SharedStore) -> Result<usize> {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CleanupMode {
+    Scheduled,
+    Manual,
+}
+
+async fn cleanup_completed_tasks(store: &SharedStore, mode: CleanupMode) -> Result<usize> {
     let now = unix_now();
     let mut db = store.lock().await;
     let user_settings = db.data.users.clone();
@@ -3227,23 +3230,29 @@ async fn cleanup_completed_tasks(store: &SharedStore) -> Result<usize> {
                 keep.push(task);
                 continue;
             };
-            let settings = user_settings
-                .get(&task.creator_id.to_string())
-                .cloned()
-                .unwrap_or_default();
-            let zone = time::parse_zone(&settings.time_zone)?;
-            let cleanup_time = time::parse_clock(&settings.cleanup_time)?;
-            let local_today = time::local_today(now, zone)?;
-            let today_cutoff = time::at_local_time(local_today, cleanup_time, zone);
-            let cutoff = if now >= today_cutoff {
-                today_cutoff
-            } else {
-                let yesterday = local_today
-                    .pred_opt()
-                    .context("date underflow while cleaning completed tasks")?;
-                time::at_local_time(yesterday, cleanup_time, zone)
+            let should_keep = match mode {
+                CleanupMode::Manual => false,
+                CleanupMode::Scheduled => {
+                    let settings = user_settings
+                        .get(&task.creator_id.to_string())
+                        .cloned()
+                        .unwrap_or_default();
+                    let zone = time::parse_zone(&settings.time_zone)?;
+                    let cleanup_time = time::parse_clock(&settings.cleanup_time)?;
+                    let local_today = time::local_today(now, zone)?;
+                    let today_cutoff = time::at_local_time(local_today, cleanup_time, zone);
+                    let cutoff = if now >= today_cutoff {
+                        today_cutoff
+                    } else {
+                        let yesterday = local_today
+                            .pred_opt()
+                            .context("date underflow while cleaning completed tasks")?;
+                        time::at_local_time(yesterday, cleanup_time, zone)
+                    };
+                    completed_at >= cutoff
+                }
             };
-            if completed_at >= cutoff {
+            if should_keep {
                 keep.push(task);
             } else {
                 changed = true;
