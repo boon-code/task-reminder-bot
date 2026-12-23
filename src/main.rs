@@ -17,7 +17,7 @@ use teloxide::{
     prelude::*,
     types::{
         CallbackQuery, ChatId, ForceReply, InlineKeyboardButton, InlineKeyboardMarkup, Message,
-        ParseMode, UserId,
+        MessageId, ParseMode, ReplyParameters, UserId,
     },
     utils::command::BotCommands,
 };
@@ -73,7 +73,8 @@ enum Command {
 
 #[derive(Clone)]
 struct Session {
-    message_id: teloxide::types::MessageId,
+    message_id: MessageId,
+    reply_to_message_id: Option<MessageId>,
     owner: UserId,
     mode: Mode,
 }
@@ -290,9 +291,10 @@ async fn text_handler(
     }
     let key = session_key(chat_id, user.id);
     let session = sessions.lock().await.get(&key).cloned();
-    let Some(session) = session else {
+    let Some(mut session) = session else {
         return Ok(());
     };
+    session.reply_to_message_id = Some(msg.id);
     if text.trim().is_empty() {
         finish_session(&bot, &sessions, key, session).await?;
         bot.send_message(chat_id, "Cancelled.").await?;
@@ -746,15 +748,8 @@ async fn callback_handler(
                         session.message_id == message_id && matches!(&session.mode, Mode::TaskList)
                     })
                 {
-                    show_task_list(
-                        &bot,
-                        &store,
-                        &sessions,
-                        chat_id,
-                        query.from.id,
-                        Some(message_id),
-                    )
-                    .await?;
+                    show_task_list(&bot, &store, &sessions, chat_id, query.from.id, session)
+                        .await?;
                 } else if changed {
                     bot.edit_message_text(chat_id, message_id, "Task status updated.")
                         .reply_markup(InlineKeyboardMarkup::default())
@@ -1305,7 +1300,7 @@ async fn callback_handler(
                 &sessions,
                 chat_id,
                 query.from.id,
-                Some(message_id),
+                Some(session),
             )
             .await?;
         }
@@ -2095,7 +2090,7 @@ async fn show_task_list(
     sessions: &SharedSessions,
     chat_id: ChatId,
     user_id: UserId,
-    message_id: Option<teloxide::types::MessageId>,
+    session: Option<Session>,
 ) -> Result<()> {
     let (tasks, group_titles) = {
         let db = store.lock().await;
@@ -2115,26 +2110,22 @@ async fn show_task_list(
     };
     if tasks.is_empty() {
         let text = "There are no tasks here.";
-        if let Some(message_id) = message_id {
-            bot.edit_message_text(chat_id, message_id, text)
-                .reply_markup(InlineKeyboardMarkup::new(vec![vec![button(
-                    "Cancel",
-                    "tasks:close",
-                )]]))
-                .await?;
-            insert_session(
+        if let Some(session) = session {
+            update_session(
+                bot,
                 sessions,
                 session_key(chat_id, user_id),
-                user_id,
-                message_id,
+                session,
+                text.into(),
+                InlineKeyboardMarkup::new(vec![vec![button("Done", "tasks:close")]]),
                 Mode::TaskList,
             )
-            .await;
+            .await?;
         } else {
             let sent = bot
                 .send_message(chat_id, text)
                 .reply_markup(InlineKeyboardMarkup::new(vec![vec![button(
-                    "Cancel",
+                    "Done",
                     "tasks:close",
                 )]]))
                 .await?;
@@ -2156,27 +2147,32 @@ async fn show_task_list(
     let mut rows = Vec::new();
     let mut details = Vec::new();
     for task in tasks {
-        let title = task_title(task.display_name.as_deref(), &task.description);
+        let short_name = task.display_name.as_deref().filter(|name| !name.is_empty());
+        let title = short_name.unwrap_or(&task.description);
         let assignee = if chat_id.0 < 0 {
             format!(" — {}", assignee_label(&task.assignee))
         } else {
             String::new()
         };
-        let reminder = if let Some(reminder) = &task.reminder {
-            format!(
-                " ⏰ {} ({} remaining)",
-                time::format_local(reminder.due_at, zone)?,
-                remaining(reminder.due_at.saturating_sub(now))
-            )
+        let reminder = if task.status == TaskStatus::Open {
+            if let Some(reminder) = &task.reminder {
+                Some(format!(
+                    "⏰ {} ({} remaining)",
+                    time::format_local(reminder.due_at, zone)?,
+                    remaining(reminder.due_at.saturating_sub(now))
+                ))
+            } else {
+                None
+            }
         } else {
-            String::new()
+            None
         };
         let (prefix, action) = match task.status {
             TaskStatus::Open => ("☐", "done"),
             TaskStatus::Completed => ("☑", "reopen"),
         };
         rows.push(vec![button(
-            shorten(&format!("{prefix} {title}{assignee}{reminder}"), 60),
+            shorten(&format!("{prefix} {title}{assignee}"), 60),
             format!("task:{action}:{}:{}", task.origin_chat_id, task.id),
         )]);
         let origin = if chat_id.0 > 0 && task.origin_chat_id < 0 {
@@ -2189,34 +2185,27 @@ async fn show_task_list(
         } else {
             String::new()
         };
-        details.push(format!(
-            "{} {}{}{}",
+        details.push(task_list_entry(
             prefix,
-            title,
-            assignee,
-            if origin.is_empty() {
-                reminder
-            } else {
-                format!("{origin}{reminder}")
-            }
+            short_name,
+            &task.description,
+            &assignee,
+            &origin,
+            reminder.as_deref(),
         ));
     }
     if chat_id.0 < 0 {
         rows.push(vec![button("Reschedule a reminder", "tasks:reschedule")]);
     }
-    rows.push(vec![button("Cancel", "tasks:close")]);
+    rows.push(vec![button("Done", "tasks:close")]);
     let text = format!("Tasks:\n{}", details.join("\n"));
     let key = session_key(chat_id, user_id);
-    if let Some(message_id) = message_id {
+    if let Some(session) = session {
         update_session(
             bot,
             sessions,
             key,
-            Session {
-                message_id,
-                owner: user_id,
-                mode: Mode::TaskList,
-            },
+            session,
             text,
             InlineKeyboardMarkup::new(rows),
             Mode::TaskList,
@@ -2342,6 +2331,7 @@ async fn show_snooze_menu(
         key,
         Session {
             message_id,
+            reply_to_message_id: None,
             owner,
             mode: Mode::SnoozeSelect {
                 origin_chat_id,
@@ -2403,25 +2393,23 @@ async fn reschedule_task(
         db.save().await?;
     }
     if return_to_tasks {
-        show_task_list(
-            bot,
-            store,
-            sessions,
-            ChatId(key.0),
-            user_id,
-            Some(session.message_id),
-        )
-        .await?;
+        show_task_list(bot, store, sessions, ChatId(key.0), user_id, Some(session)).await?;
     } else {
         let display_zone = time::parse_zone(&store.lock().await.settings(user_id.0).time_zone)?;
         let display = time::format_local(due_at, display_zone)?;
-        bot.edit_message_text(
-            ChatId(key.0),
-            session.message_id,
-            format!("Reminder snoozed until {display}."),
-        )
-        .reply_markup(InlineKeyboardMarkup::default())
-        .await?;
+        if let Some(reply_to_message_id) = session.reply_to_message_id {
+            bot.send_message(ChatId(key.0), format!("Reminder snoozed until {display}."))
+                .reply_parameters(ReplyParameters::new(reply_to_message_id))
+                .await?;
+        } else {
+            bot.edit_message_text(
+                ChatId(key.0),
+                session.message_id,
+                format!("Reminder snoozed until {display}."),
+            )
+            .reply_markup(InlineKeyboardMarkup::default())
+            .await?;
+        }
         sessions.lock().await.remove(&key);
     }
     Ok(())
@@ -2613,6 +2601,28 @@ fn task_title(display_name: Option<&str>, description: &str) -> String {
         Some(name) => format!("{name}: {description}"),
         None => description.to_string(),
     }
+}
+
+fn task_list_entry(
+    prefix: &str,
+    display_name: Option<&str>,
+    description: &str,
+    assignee: &str,
+    origin: &str,
+    reminder: Option<&str>,
+) -> String {
+    let display_name = display_name.filter(|name| !name.is_empty());
+    let mut lines = vec![format!(
+        "{prefix} {}{assignee}{origin}",
+        display_name.unwrap_or(description)
+    )];
+    if display_name.is_some() {
+        lines.push(format!("   {description}"));
+    }
+    if let Some(reminder) = reminder {
+        lines.push(format!("   {reminder}"));
+    }
+    lines.join("\n")
 }
 
 fn assignee_label(assignee: &Assignee) -> String {
@@ -3440,13 +3450,35 @@ async fn update_session(
     markup: InlineKeyboardMarkup,
     mode: Mode,
 ) -> Result<()> {
-    bot.edit_message_text(ChatId(key.0), session.message_id, text)
-        .reply_markup(markup)
-        .await?;
-    sessions
-        .lock()
-        .await
-        .insert(key, Session { mode, ..session });
+    let message_id = if let Some(reply_to_message_id) = session.reply_to_message_id {
+        let sent = bot
+            .send_message(ChatId(key.0), text)
+            .reply_parameters(ReplyParameters::new(reply_to_message_id))
+            .reply_markup(markup)
+            .await?;
+        if let Err(error) = bot
+            .edit_message_reply_markup(ChatId(key.0), session.message_id)
+            .reply_markup(InlineKeyboardMarkup::default())
+            .await
+        {
+            log::debug!("could not clear the previous menu: {error}");
+        }
+        sent.id
+    } else {
+        bot.edit_message_text(ChatId(key.0), session.message_id, text)
+            .reply_markup(markup)
+            .await?;
+        session.message_id
+    };
+    sessions.lock().await.insert(
+        key,
+        Session {
+            message_id,
+            reply_to_message_id: None,
+            mode,
+            ..session
+        },
+    );
     Ok(())
 }
 
@@ -3459,14 +3491,21 @@ async fn prompt(
     mode: Mode,
 ) -> Result<()> {
     let old_message_id = session.message_id;
-    let sent = bot
-        .send_message(ChatId(key.0), text)
-        .reply_markup(ForceReply::new())
-        .await?;
+    let sent = if let Some(reply_to_message_id) = session.reply_to_message_id {
+        bot.send_message(ChatId(key.0), text)
+            .reply_parameters(ReplyParameters::new(reply_to_message_id))
+            .reply_markup(ForceReply::new())
+            .await?
+    } else {
+        bot.send_message(ChatId(key.0), text)
+            .reply_markup(ForceReply::new())
+            .await?
+    };
     sessions.lock().await.insert(
         key,
         Session {
             message_id: sent.id,
+            reply_to_message_id: None,
             owner: session.owner,
             mode,
         },
@@ -3505,9 +3544,15 @@ async fn finish_with_text(
     session: Session,
     text: &str,
 ) -> Result<()> {
-    bot.edit_message_text(ChatId(key.0), session.message_id, text)
-        .reply_markup(InlineKeyboardMarkup::default())
-        .await?;
+    if let Some(reply_to_message_id) = session.reply_to_message_id {
+        bot.send_message(ChatId(key.0), text)
+            .reply_parameters(ReplyParameters::new(reply_to_message_id))
+            .await?;
+    } else {
+        bot.edit_message_text(ChatId(key.0), session.message_id, text)
+            .reply_markup(InlineKeyboardMarkup::default())
+            .await?;
+    }
     sessions.lock().await.remove(&key);
     Ok(())
 }
@@ -3523,6 +3568,7 @@ async fn insert_session(
         key,
         Session {
             message_id,
+            reply_to_message_id: None,
             owner,
             mode,
         },
@@ -3583,7 +3629,7 @@ fn init_logging(verbose: bool) {
 
 #[cfg(test)]
 mod tests {
-    use super::{retry_delay, task_can_be_managed, task_title};
+    use super::{retry_delay, task_can_be_managed, task_list_entry, task_title};
     use crate::data::{Assignee, Task, TaskStatus};
     use teloxide::types::{ChatId, UserId};
 
@@ -3636,5 +3682,24 @@ mod tests {
             "Kitchen: Wash dishes"
         );
         assert_eq!(task_title(None, "Wash dishes"), "Wash dishes");
+    }
+
+    #[test]
+    fn task_list_details_put_description_and_reminder_on_separate_lines() {
+        assert_eq!(
+            task_list_entry(
+                "☐",
+                Some("Kitchen"),
+                "Wash dishes",
+                " — Alex",
+                " [Family]",
+                Some("⏰ 8:30 (2h remaining)")
+            ),
+            "☐ Kitchen — Alex [Family]\n   Wash dishes\n   ⏰ 8:30 (2h remaining)"
+        );
+        assert_eq!(
+            task_list_entry("☑", None, "Wash dishes", "", "", None),
+            "☑ Wash dishes"
+        );
     }
 }
