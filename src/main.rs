@@ -1530,14 +1530,10 @@ async fn start_new(
     user_id: UserId,
 ) -> Result<()> {
     let markup = InlineKeyboardMarkup::new(vec![
-        vec![
-            button("From template · reminder", "new:template:yes"),
-            button("From template · no reminder", "new:template:no"),
-        ],
-        vec![
-            button("Direct task · reminder", "new:direct:yes"),
-            button("Direct task · no reminder", "new:direct:no"),
-        ],
+        vec![button("From template · reminder", "new:template:yes")],
+        vec![button("From template · no reminder", "new:template:no")],
+        vec![button("Direct task · reminder", "new:direct:yes")],
+        vec![button("Direct task · no reminder", "new:direct:no")],
         vec![button("Cancel", "new:cancel")],
     ]);
     let sent = bot
