@@ -22,7 +22,7 @@ use teloxide::{
     utils::command::BotCommands,
 };
 use tokio::{
-    sync::Mutex,
+    sync::{Mutex, watch},
     time::{Duration, sleep},
 };
 
@@ -34,6 +34,11 @@ type SessionKey = (i64, u64);
 type SharedSessions = Arc<Mutex<HashMap<SessionKey, Session>>>;
 
 const PERIODIC_INTERVAL_SECONDS: u64 = 10;
+
+const MAX_COMMAND_REGISTRATION_ATTEMPTS: u32 = 100;
+const COMMAND_REGISTRATION_RETRY_DELAY: Duration = Duration::from_secs(10);
+const DISPATCHER_RETRY_INITIAL_DELAY: Duration = Duration::from_secs(1);
+const DISPATCHER_RETRY_MAX_DELAY: Duration = Duration::from_secs(60);
 
 #[cfg(git_build_info)]
 pub const LONG_VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), " (", env!("GIT_DETAILS"), ")");
@@ -197,6 +202,121 @@ enum Mode {
     },
 }
 
+async fn register_commands(bot: Bot, mut shutdown_rx: watch::Receiver<bool>) {
+    let mut retries = MAX_COMMAND_REGISTRATION_ATTEMPTS;
+    while retries > 0 {
+        let result = bot.set_my_commands(Command::bot_commands()).await;
+        match result {
+            Ok(_) => {
+                info!("Bot commands registered");
+                return;
+            }
+            Err(err) => {
+                let mut retry_delay = COMMAND_REGISTRATION_RETRY_DELAY;
+
+                match err {
+                    teloxide::RequestError::RetryAfter(seconds) => {
+                        let retry_after = seconds.duration();
+                        if retry_after > retry_delay {
+                            retry_delay = retry_after;
+                        }
+                    }
+                    teloxide::RequestError::Network(error) => {
+                        info!(
+                            "Network error: {}, retry in {} seconds",
+                            error,
+                            retry_delay.as_secs()
+                        );
+                    }
+                    _ => {
+                        error!(
+                            "Failed to register bot commands (remaining retries: {retries}): {err}"
+                        );
+                        retries -= 1;
+                    }
+                }
+                if retries > 0_u32 {
+                    let running = sleep_interruptible(retry_delay, &mut shutdown_rx).await;
+                    if !running {
+                        info!("command registration stopped for shutdown");
+                        return;
+                    }
+                }
+            }
+        }
+    }
+
+    warn!("Skip updating bot commands: Failed {MAX_COMMAND_REGISTRATION_ATTEMPTS} times.");
+}
+
+fn dispatcher_retry_delay(failed_attempts: u32) -> Duration {
+    let exponent = failed_attempts.saturating_sub(1).min(u32::BITS - 1);
+    let multiplier = 1u64.checked_shl(exponent).unwrap_or(u64::MAX);
+    let delay = DISPATCHER_RETRY_INITIAL_DELAY
+        .as_secs()
+        .checked_mul(multiplier)
+        .unwrap_or(u64::MAX)
+        .min(DISPATCHER_RETRY_MAX_DELAY.as_secs());
+
+    Duration::from_secs(delay)
+}
+
+async fn dispatch(bot: Bot, store: SharedStore, sessions: SharedSessions) -> Result<()> {
+    let handler = dptree::entry()
+        .branch(
+            Update::filter_message()
+                .branch(teloxide::filter_command::<Command, _>().endpoint(command_handler))
+                .branch(dptree::endpoint(text_handler)),
+        )
+        .branch(Update::filter_callback_query().endpoint(callback_handler));
+
+    let mut dispatcher = Dispatcher::builder(bot.clone(), handler)
+        .dependencies(dptree::deps![store, sessions])
+        .enable_ctrlc_handler()
+        .default_handler(|update| async move {
+            debug!("Unhandled update: {update:?}");
+        })
+        .error_handler(LoggingErrorHandler::with_custom_text(
+            "An error occurred while processing an update",
+        ))
+        .build();
+
+    let mut dispatcher_failed_attempts: u32 = 0;
+    loop {
+        let listener = teloxide::update_listeners::polling_default(bot.clone()).await;
+        let listener_error_handler =
+            LoggingErrorHandler::with_custom_text("An error from the update listener");
+
+        match dispatcher
+            .try_dispatch_with_listener(listener, listener_error_handler)
+            .await
+        {
+            Ok(()) => break,
+            Err(teloxide::RequestError::Network(error)) => {
+                dispatcher_failed_attempts = dispatcher_failed_attempts.saturating_add(1);
+                let retry_delay = dispatcher_retry_delay(dispatcher_failed_attempts);
+                warn!(
+                    "Dispatcher could not connect to Telegram: {error}; retry in {} seconds",
+                    retry_delay.as_secs()
+                );
+                tokio::select! {
+                    signal = tokio::signal::ctrl_c() => {
+                        signal.context("failed to listen for Ctrl-C")?;
+                        info!("Ctrl-C received while waiting to retry the dispatcher");
+                        break;
+                    }
+                    _ = sleep(retry_delay) => {
+                        debug!("Retry after {} second(s)", retry_delay.as_secs_f32());
+                    }
+                }
+            }
+            Err(error) => return Err(error).context("dispatcher failed to initialize"),
+        }
+    }
+
+    Ok(())
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     let args = Args::parse();
@@ -213,30 +333,17 @@ async fn main() -> Result<()> {
     }
 
     reconcile_recurring_after_startup(&store).await?;
-    let scheduler = tokio::spawn(periodic_handler(bot.clone(), store.clone()));
-    let handler = dptree::entry()
-        .branch(
-            Update::filter_message()
-                .branch(teloxide::filter_command::<Command, _>().endpoint(command_handler))
-                .branch(dptree::endpoint(text_handler)),
-        )
-        .branch(Update::filter_callback_query().endpoint(callback_handler));
-
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let command_registration = tokio::spawn(register_commands(bot.clone(), shutdown_rx.clone()));
+    let scheduler = tokio::spawn(periodic_handler(bot.clone(), store.clone(), shutdown_rx));
     info!("Task reminder bot started");
-    Dispatcher::builder(bot, handler)
-        .dependencies(dptree::deps![store, sessions])
-        .enable_ctrlc_handler()
-        .default_handler(|update| async move {
-            debug!("Unhandled update: {update:?}");
-        })
-        .error_handler(LoggingErrorHandler::with_custom_text(
-            "An error occurred while processing an update",
-        ))
-        .build()
-        .dispatch()
-        .await;
 
-    scheduler.abort();
+    dispatch(bot, store, sessions).await?;
+
+    shutdown_tx.send(true)?;
+
+    tokio::try_join!(scheduler, command_registration)?;
+
     Ok(())
 }
 
@@ -3080,18 +3187,42 @@ async fn start_reschedule_with_session(
     show_task_list_for_reschedule(bot, store, sessions, key, session).await
 }
 
-async fn periodic_handler(bot: Bot, store: SharedStore) {
+// Returns false if interrupted (ctrl-c), else true.
+async fn sleep_interruptible(delay: Duration, shutdown_rx: &mut watch::Receiver<bool>) -> bool {
+    loop {
+        tokio::select! {
+            _ = shutdown_rx.changed() => {
+                if *shutdown_rx.borrow() {
+                    return false;
+                }
+            }
+            _ = sleep(delay) => {
+                debug!("Retry after {} second(s)", delay.as_secs_f32());
+                return true;
+            }
+        }
+    }
+}
+
+async fn periodic_handler(bot: Bot, store: SharedStore, mut shutdown_rx: watch::Receiver<bool>) {
     debug!(
         "periodic task handler started with a {} second interval",
         PERIODIC_INTERVAL_SECONDS
     );
-    loop {
+    let mut running = true;
+    while running {
         debug!("starting periodic task tick");
         if let Err(error) = periodic_tick(&bot, &store).await {
             error!("periodic task handler failed: {error:#}");
         }
-        sleep(Duration::from_secs(PERIODIC_INTERVAL_SECONDS)).await;
+        running = sleep_interruptible(
+            Duration::from_secs(PERIODIC_INTERVAL_SECONDS),
+            &mut shutdown_rx,
+        )
+        .await;
     }
+
+    info!("Shutting down periodic handler");
 }
 
 async fn reconcile_recurring_after_startup(store: &SharedStore) -> Result<()> {
@@ -3318,8 +3449,7 @@ async fn deliver_due_reminders(bot: &Bot, store: &SharedStore) -> Result<()> {
         let display_zone = task_display_zone(store, &task).await?;
         debug!(
             "attempting reminder delivery for task {} to chat {}",
-            task.id,
-            destination.0
+            task.id, destination.0
         );
         let result = bot
             .send_message(
@@ -3366,9 +3496,7 @@ async fn deliver_due_reminders(bot: &Bot, store: &SharedStore) -> Result<()> {
                     Some(unix_now().saturating_add(retry_delay(active_reminder.sent_count)));
                 debug!(
                     "delivered reminder for task {} as message {}; next attempt at {:?}",
-                    task.id,
-                    message.id.0,
-                    active_reminder.next_notification_at
+                    task.id, message.id.0, active_reminder.next_notification_at
                 );
             }
             Err(error) => {
@@ -3386,9 +3514,7 @@ async fn deliver_due_reminders(bot: &Bot, store: &SharedStore) -> Result<()> {
                 let notify_origin = matches!(task.assignee, Assignee::User { .. });
                 debug!(
                     "reminder delivery failure state for task {}: next attempt at {:?}, delivery_failed={}",
-                    task.id,
-                    active_reminder.next_notification_at,
-                    active_reminder.delivery_failed
+                    task.id, active_reminder.next_notification_at, active_reminder.delivery_failed
                 );
                 db.save().await?;
                 drop(db);
