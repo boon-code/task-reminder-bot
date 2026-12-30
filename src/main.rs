@@ -338,11 +338,23 @@ async fn main() -> Result<()> {
     let scheduler = tokio::spawn(periodic_handler(bot.clone(), store.clone(), shutdown_rx));
     info!("Task reminder bot started");
 
-    dispatch(bot, store, sessions).await?;
+    let result = dispatch(bot, store, sessions).await;
+    if let Err(e) = result {
+        warn!("dispatch returned an error: {e}");
+    }
 
-    shutdown_tx.send(true)?;
+    let result = shutdown_tx.send(true);
+    if result.is_err() {
+        if shutdown_tx.is_closed() {
+            debug!("Command registration is already closed");
+        } else {
+            result?;
+        }
+    }
 
     tokio::try_join!(scheduler, command_registration)?;
+
+    info!("Cleanly shut down");
 
     Ok(())
 }
