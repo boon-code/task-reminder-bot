@@ -11,7 +11,7 @@ use data::{
     Assignee, ChatData, Database, DeliveredMessage, Participant, RecurringDefinition, Reminder,
     SilentSpan, Store, Task, TaskStatus, Template,
 };
-use log::{error, info, warn};
+use log::{debug, error, info, warn};
 use teloxide::{
     dispatching::UpdateFilterExt,
     prelude::*,
@@ -227,7 +227,7 @@ async fn main() -> Result<()> {
         .dependencies(dptree::deps![store, sessions])
         .enable_ctrlc_handler()
         .default_handler(|update| async move {
-            log::debug!("Unhandled update: {update:?}");
+            debug!("Unhandled update: {update:?}");
         })
         .error_handler(LoggingErrorHandler::with_custom_text(
             "An error occurred while processing an update",
@@ -2428,7 +2428,7 @@ async fn show_snooze_menu(
         .reply_markup(InlineKeyboardMarkup::new(rows))
         .await;
     if let Err(error) = sent_or_edit {
-        log::debug!("could not replace task reminder buttons with snooze choices: {error}");
+        debug!("could not replace task reminder buttons with snooze choices: {error}");
         let sent = bot
             .send_message(message_chat_id, "Choose a snooze time:")
             .reply_markup(InlineKeyboardMarkup::new(vec![vec![button(
@@ -3081,12 +3081,12 @@ async fn start_reschedule_with_session(
 }
 
 async fn periodic_handler(bot: Bot, store: SharedStore) {
-    log::debug!(
+    debug!(
         "periodic task handler started with a {} second interval",
         PERIODIC_INTERVAL_SECONDS
     );
     loop {
-        log::debug!("starting periodic task tick");
+        debug!("starting periodic task tick");
         if let Err(error) = periodic_tick(&bot, &store).await {
             error!("periodic task handler failed: {error:#}");
         }
@@ -3123,11 +3123,11 @@ async fn reconcile_recurring_after_startup(store: &SharedStore) -> Result<()> {
 }
 
 async fn periodic_tick(bot: &Bot, store: &SharedStore) -> Result<()> {
-    log::debug!("periodic tick: generating recurring tasks");
+    debug!("periodic tick: generating recurring tasks");
     generate_recurring_tasks(store).await?;
-    log::debug!("periodic tick: cleaning completed tasks");
+    debug!("periodic tick: cleaning completed tasks");
     cleanup_completed_tasks(store, CleanupMode::Scheduled).await?;
-    log::debug!("periodic tick: delivering due reminders");
+    debug!("periodic tick: delivering due reminders");
     deliver_due_reminders(bot, store).await
 }
 
@@ -3275,7 +3275,7 @@ async fn cleanup_completed_tasks(store: &SharedStore, mode: CleanupMode) -> Resu
 
 async fn deliver_due_reminders(bot: &Bot, store: &SharedStore) -> Result<()> {
     let now = unix_now();
-    log::debug!("checking for due reminders at {now}");
+    debug!("checking for due reminders at {now}");
     let due = {
         let db = store.lock().await;
         db.data
@@ -3292,10 +3292,10 @@ async fn deliver_due_reminders(bot: &Bot, store: &SharedStore) -> Result<()> {
             })
             .collect::<Vec<_>>()
     };
-    log::debug!("found {} due reminder(s)", due.len());
+    debug!("found {} due reminder(s)", due.len());
     for task in due {
         if is_task_silent(store, &task, now).await? {
-            log::debug!(
+            debug!(
                 "deferring reminder for task {} because the assignee is in silent time",
                 task.id
             );
@@ -3316,7 +3316,7 @@ async fn deliver_due_reminders(bot: &Bot, store: &SharedStore) -> Result<()> {
         };
         let reminder = task.reminder.as_ref().expect("reminder was filtered");
         let display_zone = task_display_zone(store, &task).await?;
-        log::debug!(
+        debug!(
             "attempting reminder delivery for task {} to chat {}",
             task.id,
             destination.0
@@ -3331,21 +3331,21 @@ async fn deliver_due_reminders(bot: &Bot, store: &SharedStore) -> Result<()> {
             .await;
         let mut db = store.lock().await;
         let Some(active) = find_task_mut(db.chat_mut(ChatId(task.origin_chat_id)), task.id) else {
-            log::debug!(
+            debug!(
                 "task {} was removed before its reminder delivery could be recorded",
                 task.id
             );
             continue;
         };
         if active.status != TaskStatus::Open {
-            log::debug!(
+            debug!(
                 "task {} is no longer open; not recording its reminder delivery",
                 task.id
             );
             continue;
         }
         let Some(active_reminder) = active.reminder.as_mut() else {
-            log::debug!(
+            debug!(
                 "task {} no longer has a reminder; not recording its delivery",
                 task.id
             );
@@ -3364,7 +3364,7 @@ async fn deliver_due_reminders(bot: &Bot, store: &SharedStore) -> Result<()> {
                 }
                 active_reminder.next_notification_at =
                     Some(unix_now().saturating_add(retry_delay(active_reminder.sent_count)));
-                log::debug!(
+                debug!(
                     "delivered reminder for task {} as message {}; next attempt at {:?}",
                     task.id,
                     message.id.0,
@@ -3384,7 +3384,7 @@ async fn deliver_due_reminders(bot: &Bot, store: &SharedStore) -> Result<()> {
                     };
                 active_reminder.delivery_failed = matches!(task.assignee, Assignee::User { .. });
                 let notify_origin = matches!(task.assignee, Assignee::User { .. });
-                log::debug!(
+                debug!(
                     "reminder delivery failure state for task {}: next attempt at {:?}, delivery_failed={}",
                     task.id,
                     active_reminder.next_notification_at,
@@ -3654,7 +3654,7 @@ async fn update_session(
             .reply_markup(InlineKeyboardMarkup::default())
             .await
         {
-            log::debug!("could not clear the previous menu: {error}");
+            debug!("could not clear the previous menu: {error}");
         }
         sent.id
     } else {
@@ -3708,7 +3708,7 @@ async fn prompt(
         .reply_markup(InlineKeyboardMarkup::default())
         .await
     {
-        log::debug!("could not clear the previous menu: {error}");
+        debug!("could not clear the previous menu: {error}");
     }
     Ok(())
 }
@@ -3724,7 +3724,7 @@ async fn finish_session(
         .reply_markup(InlineKeyboardMarkup::default())
         .await
     {
-        log::debug!("could not clear the menu: {error}");
+        debug!("could not clear the menu: {error}");
     }
     sessions.lock().await.remove(&key);
     Ok(())
@@ -3775,7 +3775,7 @@ async fn close_session(bot: &Bot, sessions: &SharedSessions, key: SessionKey) {
             .reply_markup(InlineKeyboardMarkup::default())
             .await
     {
-        log::debug!("could not clear an old menu: {error}");
+        debug!("could not clear an old menu: {error}");
     }
 }
 
