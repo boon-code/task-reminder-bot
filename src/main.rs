@@ -1121,7 +1121,7 @@ async fn callback_handler(
             )
             .await?;
         }
-        (Mode::TemplateHome, "tpl:cancel") => {
+        (Mode::TemplateHome, "tpl:close") => {
             bot.answer_callback_query(query.id).await?;
             finish_session(&bot, &sessions, key, session).await?;
         }
@@ -1965,7 +1965,7 @@ async fn show_template_home(
             format!("tpl:edit:{}", template.id),
         )]);
     }
-    rows.push(vec![button("Cancel", "tpl:cancel")]);
+    rows.push(vec![button("Close", "tpl:close")]);
     let text = if chat.templates.is_empty() {
         "No templates yet. Add one to make it available in /new.".into()
     } else {
@@ -2150,7 +2150,7 @@ async fn show_manage_home(
         vec![button("Remove silent time span", "mg:remove-silent")],
         vec![button("Set time zone", "mg:timezone")],
         vec![button("Set cleanup time", "mg:cleanup")],
-        vec![button("Done", "mg:close")],
+        vec![button("Close", "mg:close")],
     ]);
     render_or_send(
         bot,
@@ -2258,7 +2258,7 @@ async fn show_task_list(
                 session_key(chat_id, user_id),
                 session,
                 text.into(),
-                InlineKeyboardMarkup::new(vec![vec![button("Done", "tasks:close")]]),
+                InlineKeyboardMarkup::new(vec![vec![button("Close", "tasks:close")]]),
                 Mode::TaskList,
             )
             .await?;
@@ -2266,7 +2266,7 @@ async fn show_task_list(
             let sent = bot
                 .send_message(chat_id, text)
                 .reply_markup(InlineKeyboardMarkup::new(vec![vec![button(
-                    "Done",
+                    "Close",
                     "tasks:close",
                 )]]))
                 .await?;
@@ -2345,7 +2345,7 @@ async fn show_task_list(
     if chat_id.0 < 0 {
         rows.push(vec![button("Reschedule a reminder", "tasks:reschedule")]);
     }
-    rows.push(vec![button("Done", "tasks:close")]);
+    rows.push(vec![button("Close", "tasks:close")]);
     let mut sections = Vec::new();
     if !completed_details.is_empty() {
         sections.push(format!("Completed:\n{}", completed_details.join("\n")));
@@ -2435,7 +2435,7 @@ async fn show_revive_list(
             None,
         ));
     }
-    rows.push(vec![button("Done", "tasks:close")]);
+    rows.push(vec![button("Close", "tasks:close")]);
     let text = if details.is_empty() {
         "There are no completed tasks here.".to_string()
     } else {
@@ -2918,7 +2918,7 @@ async fn show_recurring_home(
             format!("rec:edit:{}", item.id),
         )]
     }));
-    rows.push(vec![button("Cancel", "rec:close")]);
+    rows.push(vec![button("Close", "rec:close")]);
     let text = if recurring.is_empty() {
         "No recurring tasks yet. Create one to add tasks automatically.".into()
     } else {
