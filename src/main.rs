@@ -35,8 +35,14 @@ type SharedSessions = Arc<Mutex<HashMap<SessionKey, Session>>>;
 
 const PERIODIC_INTERVAL_SECONDS: u64 = 10;
 
+#[cfg(git_build_info)]
+pub const LONG_VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), " (", env!("GIT_DETAILS"), ")");
+
+#[cfg(not(git_build_info))]
+pub const LONG_VERSION: &str = env!("CARGO_PKG_VERSION");
+
 #[derive(Parser, Debug)]
-#[command(name = "remind-bot", about = "Task reminder bot")]
+#[command(name = "remind-bot", about = "Task reminder bot", version = env!("CARGO_PKG_VERSION"), long_version = LONG_VERSION)]
 struct Args {
     /// Telegram bot token, or a path to a file containing the token.
     token: String,
