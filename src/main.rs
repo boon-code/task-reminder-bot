@@ -2250,36 +2250,14 @@ async fn show_task_list(
     };
     sort_completed_first(&mut tasks);
     if tasks.is_empty() {
-        let text = "There are no tasks here.";
-        if let Some(session) = session {
-            update_session(
-                bot,
-                sessions,
-                session_key(chat_id, user_id),
-                session,
-                text.into(),
-                InlineKeyboardMarkup::new(vec![vec![button("Close", "tasks:close")]]),
-                Mode::TaskList,
-            )
-            .await?;
-        } else {
-            let sent = bot
-                .send_message(chat_id, text)
-                .reply_markup(InlineKeyboardMarkup::new(vec![vec![button(
-                    "Close",
-                    "tasks:close",
-                )]]))
-                .await?;
-            insert_session(
-                sessions,
-                session_key(chat_id, user_id),
-                user_id,
-                sent.id,
-                Mode::TaskList,
-            )
-            .await;
-        }
-        return Ok(());
+        return send_or_finish_text(
+            bot,
+            sessions,
+            session_key(chat_id, user_id),
+            session,
+            "There are no tasks here.",
+        )
+        .await;
     }
 
     let settings = store.lock().await.settings(user_id.0);
@@ -2342,10 +2320,6 @@ async fn show_task_list(
             active_details.push(detail);
         }
     }
-    if chat_id.0 < 0 {
-        rows.push(vec![button("Reschedule a reminder", "tasks:reschedule")]);
-    }
-    rows.push(vec![button("Close", "tasks:close")]);
     let mut sections = Vec::new();
     if !completed_details.is_empty() {
         sections.push(format!("Completed:\n{}", completed_details.join("\n")));
@@ -2355,6 +2329,13 @@ async fn show_task_list(
     }
     let text = format!("Tasks:\n{}", sections.join("\n\n"));
     let key = session_key(chat_id, user_id);
+    if rows.is_empty() {
+        return send_or_finish_text(bot, sessions, key, session, &text).await;
+    }
+    if chat_id.0 < 0 {
+        rows.push(vec![button("Reschedule a reminder", "tasks:reschedule")]);
+    }
+    rows.push(vec![button("Close", "tasks:close")]);
     if let Some(session) = session {
         update_session(
             bot,
@@ -2404,6 +2385,17 @@ async fn show_revive_list(
         (tasks, group_titles)
     };
 
+    if tasks.is_empty() {
+        return send_or_finish_text(
+            bot,
+            sessions,
+            session_key(chat_id, user_id),
+            session,
+            "There are no completed tasks here.",
+        )
+        .await;
+    }
+
     let mut rows = Vec::new();
     let mut details = Vec::new();
     for task in tasks {
@@ -2436,11 +2428,7 @@ async fn show_revive_list(
         ));
     }
     rows.push(vec![button("Close", "tasks:close")]);
-    let text = if details.is_empty() {
-        "There are no completed tasks here.".to_string()
-    } else {
-        format!("Completed tasks:\n{}", details.join("\n"))
-    };
+    let text = format!("Completed tasks:\n{}", details.join("\n"));
     let key = session_key(chat_id, user_id);
     if let Some(session) = session {
         update_session(
@@ -3886,6 +3874,22 @@ async fn finish_with_text(
     }
     sessions.lock().await.remove(&key);
     Ok(())
+}
+
+/// Sends a plain status message or closes an active menu session with it.
+async fn send_or_finish_text(
+    bot: &Bot,
+    sessions: &SharedSessions,
+    key: SessionKey,
+    session: Option<Session>,
+    text: &str,
+) -> Result<()> {
+    if let Some(session) = session {
+        finish_with_text(bot, sessions, key, session, text).await
+    } else {
+        bot.send_message(ChatId(key.0), text).await?;
+        Ok(())
+    }
 }
 
 async fn insert_session(
