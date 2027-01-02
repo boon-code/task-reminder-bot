@@ -2673,14 +2673,7 @@ async fn handle_ok_reply(
                     .notifications
                     .iter()
                     .any(|sent| sent.chat_id == message.chat.id.0);
-                let delivered_here = match &task.assignee {
-                    Assignee::Everyone => task.origin_chat_id == message.chat.id.0,
-                    Assignee::User { id, .. } => {
-                        *id == user_id.0 && *id as i64 == message.chat.id.0
-                    }
-                };
-                (matches_delivery
-                    || (message.reply_to_message().is_none() && delivered_here && sent_here))
+                (matches_delivery || (message.reply_to_message().is_none() && sent_here))
                     .then_some((task.origin_chat_id, task.id))
             })
             .collect::<Vec<_>>()
@@ -3492,33 +3485,15 @@ async fn deliver_due_reminders(bot: &Bot, store: &SharedStore) -> Result<()> {
             );
             continue;
         }
-        let destination = match &task.assignee {
-            Assignee::Everyone => ChatId(task.origin_chat_id),
-            Assignee::User { id, .. } => {
-                let Ok(id) = i64::try_from(*id) else {
-                    error!(
-                        "assignee id does not fit Telegram chat id for task {}",
-                        task.id
-                    );
-                    continue;
-                };
-                ChatId(id)
-            }
-        };
         let reminder = task.reminder.as_ref().expect("reminder was filtered");
-        let display_zone = task_display_zone(store, &task).await?;
-        debug!(
-            "attempting reminder delivery for task {} to chat {}",
-            task.id, destination.0
-        );
-        let result = bot
-            .send_message(
-                destination,
-                task_reminder_message(&task, reminder, display_zone)?,
-            )
-            .parse_mode(ParseMode::Html)
-            .reply_markup(task_reminder_keyboard(&task))
-            .await;
+        let group_title = if task.origin_chat_id < 0 {
+            store.lock().await.chat(ChatId(task.origin_chat_id)).title
+        } else {
+            None
+        };
+        let (delivered, permanent_dm_failure) =
+            deliver_task_reminder(bot, store, &task, reminder, group_title.as_deref()).await?;
+
         let mut db = store.lock().await;
         let Some(active) = find_task_mut(db.chat_mut(ChatId(task.origin_chat_id)), task.id) else {
             debug!(
@@ -3541,62 +3516,286 @@ async fn deliver_due_reminders(bot: &Bot, store: &SharedStore) -> Result<()> {
             );
             continue;
         };
-        match result {
-            Ok(message) => {
-                active_reminder.sent_count = active_reminder.sent_count.saturating_add(1);
-                active_reminder.delivery_failed = false;
-                active_reminder.notifications.push(DeliveredMessage {
-                    chat_id: destination.0,
-                    message_id: message.id.0,
-                });
-                if active_reminder.notifications.len() > 30 {
-                    active_reminder.notifications.remove(0);
-                }
-                active_reminder.next_notification_at =
-                    Some(unix_now().saturating_add(retry_delay(active_reminder.sent_count)));
-                debug!(
-                    "delivered reminder for task {} as message {}; next attempt at {:?}",
-                    task.id, message.id.0, active_reminder.next_notification_at
-                );
+
+        if !delivered.is_empty() {
+            active_reminder.sent_count = active_reminder.sent_count.saturating_add(1);
+            active_reminder.delivery_failed = false;
+            active_reminder.notifications.extend(delivered);
+            if active_reminder.notifications.len() > 60 {
+                let excess = active_reminder.notifications.len() - 60;
+                active_reminder.notifications.drain(..excess);
             }
-            Err(error) => {
-                error!(
-                    "failed to deliver reminder for task {} to chat {}: {error}",
-                    task.id, destination.0
-                );
-                active_reminder.next_notification_at =
-                    if matches!(task.assignee, Assignee::User { .. }) {
-                        None
-                    } else {
-                        Some(unix_now().saturating_add(60))
-                    };
-                active_reminder.delivery_failed = matches!(task.assignee, Assignee::User { .. });
-                let notify_origin = matches!(task.assignee, Assignee::User { .. });
-                debug!(
-                    "reminder delivery failure state for task {}: next attempt at {:?}, delivery_failed={}",
-                    task.id, active_reminder.next_notification_at, active_reminder.delivery_failed
-                );
-                db.save().await?;
-                drop(db);
-                if notify_origin
-                    && let Err(notice_error) = bot
-                        .send_message(
-                            ChatId(task.origin_chat_id),
-                            format!(
-                                "I couldn't send the reminder to {}. They need to open a private chat with the bot and press Start.",
-                                assignee_label(&task.assignee)
-                            ),
-                        )
-                        .await
-                {
-                    error!("could not report private reminder failure: {notice_error}");
-                }
-                continue;
-            }
+            active_reminder.next_notification_at =
+                Some(unix_now().saturating_add(retry_delay(active_reminder.sent_count)));
+            debug!(
+                "delivered reminder for task {}; next attempt at {:?}",
+                task.id, active_reminder.next_notification_at
+            );
+        } else if permanent_dm_failure {
+            active_reminder.next_notification_at = None;
+            active_reminder.delivery_failed = true;
+            debug!(
+                "reminder delivery permanently failed for personal task {}",
+                task.id
+            );
+        } else {
+            active_reminder.next_notification_at = Some(unix_now().saturating_add(60));
+            debug!(
+                "reminder delivery failed for task {}; retrying at {:?}",
+                task.id, active_reminder.next_notification_at
+            );
         }
         db.save().await?;
     }
     Ok(())
+}
+
+/// Delivers a due reminder to direct chats first, falling back to the group chat when needed.
+async fn deliver_task_reminder(
+    bot: &Bot,
+    store: &SharedStore,
+    task: &Task,
+    reminder: &Reminder,
+    group_title: Option<&str>,
+) -> Result<(Vec<DeliveredMessage>, bool)> {
+    match &task.assignee {
+        Assignee::User { id, .. } => {
+            let Ok(user_chat_id) = i64::try_from(*id) else {
+                error!(
+                    "assignee id does not fit Telegram chat id for task {}",
+                    task.id
+                );
+                return Ok((Vec::new(), false));
+            };
+            match send_reminder_to_chat(
+                bot,
+                store,
+                task,
+                reminder,
+                ChatId(user_chat_id),
+                group_title,
+            )
+            .await
+            {
+                Ok(message) => Ok((vec![message], false)),
+                Err(error) => {
+                    warn!(
+                        "failed to deliver direct reminder for task {} to user {}: {error}",
+                        task.id, user_chat_id
+                    );
+                    if task.origin_chat_id >= 0 {
+                        return Ok((Vec::new(), true));
+                    }
+                    match send_reminder_to_chat(
+                        bot,
+                        store,
+                        task,
+                        reminder,
+                        ChatId(task.origin_chat_id),
+                        group_title,
+                    )
+                    .await
+                    {
+                        Ok(message) => Ok((vec![message], false)),
+                        Err(group_error) => {
+                            error!(
+                                "failed to deliver fallback reminder for task {} to group {}: {group_error}",
+                                task.id, task.origin_chat_id
+                            );
+                            Ok((Vec::new(), false))
+                        }
+                    }
+                }
+            }
+        }
+        Assignee::Everyone => {
+            let (recipient_ids, has_unseen_members) =
+                resolve_everyone_recipients(bot, store, ChatId(task.origin_chat_id), task.creator_id)
+                    .await;
+            let mut delivered = Vec::new();
+            let mut dm_results = Vec::with_capacity(recipient_ids.len());
+            for user_id in recipient_ids {
+                let Ok(user_chat_id) = i64::try_from(user_id) else {
+                    dm_results.push(false);
+                    continue;
+                };
+                match send_reminder_to_chat(
+                    bot,
+                    store,
+                    task,
+                    reminder,
+                    ChatId(user_chat_id),
+                    group_title,
+                )
+                .await
+                {
+                    Ok(message) => {
+                        delivered.push(message);
+                        dm_results.push(true);
+                    }
+                    Err(error) => {
+                        debug!(
+                            "could not deliver everyone reminder for task {} to user {}: {error}",
+                            task.id, user_id
+                        );
+                        dm_results.push(false);
+                    }
+                }
+            }
+            if should_fallback_to_group(&dm_results, has_unseen_members) {
+                match send_reminder_to_chat(
+                    bot,
+                    store,
+                    task,
+                    reminder,
+                    ChatId(task.origin_chat_id),
+                    group_title,
+                )
+                .await
+                {
+                    Ok(message) => delivered.push(message),
+                    Err(error) => {
+                        error!(
+                            "failed to deliver fallback reminder for task {} to group {}: {error}",
+                            task.id, task.origin_chat_id
+                        );
+                    }
+                }
+            }
+            Ok((delivered, false))
+        }
+    }
+}
+
+async fn send_reminder_to_chat(
+    bot: &Bot,
+    store: &SharedStore,
+    task: &Task,
+    reminder: &Reminder,
+    destination: ChatId,
+    group_title: Option<&str>,
+) -> Result<DeliveredMessage> {
+    let display_zone = reminder_display_zone(store, task, destination).await?;
+    debug!(
+        "attempting reminder delivery for task {} to chat {}",
+        task.id, destination.0
+    );
+    let message = bot
+        .send_message(
+            destination,
+            task_reminder_message(task, reminder, display_zone, destination, group_title)?,
+        )
+        .parse_mode(ParseMode::Html)
+        .reply_markup(task_reminder_keyboard(task))
+        .await?;
+    Ok(DeliveredMessage {
+        chat_id: destination.0,
+        message_id: message.id.0,
+    })
+}
+
+/// Resolves active group members for an `Everyone` reminder and reports whether unseen members may exist.
+async fn resolve_everyone_recipients(
+    bot: &Bot,
+    store: &SharedStore,
+    group_chat_id: ChatId,
+    creator_id: u64,
+) -> (Vec<u64>, bool) {
+    let mut candidate_ids = store
+        .lock()
+        .await
+        .chat(group_chat_id)
+        .participants
+        .into_iter()
+        .map(|participant| participant.id)
+        .collect::<Vec<_>>();
+    if !candidate_ids.contains(&creator_id) {
+        candidate_ids.push(creator_id);
+    }
+
+    let member_count = match bot.get_chat_member_count(group_chat_id).await {
+        Ok(count) => Some(count),
+        Err(error) => {
+            debug!("could not fetch member count for group {}: {error}", group_chat_id.0);
+            None
+        }
+    };
+
+    let mut active_ids = Vec::new();
+    let mut departed_ids = Vec::new();
+    let mut uncertain = false;
+    for id in candidate_ids {
+        match bot.get_chat_member(group_chat_id, UserId(id)).await {
+            Ok(member) if !member.kind.is_present() => {
+                departed_ids.push(id);
+            }
+            Ok(member) if !member.user.is_bot => {
+                if let Err(error) =
+                    remember_participant(store, group_chat_id, &member.user, None).await
+                {
+                    debug!("could not update participant {id} in {}: {error}", group_chat_id.0);
+                }
+                active_ids.push(id);
+            }
+            Ok(_) => {}
+            Err(error) => {
+                debug!(
+                    "could not verify membership of user {id} in group {}: {error}",
+                    group_chat_id.0
+                );
+                uncertain = true;
+                active_ids.push(id);
+            }
+        }
+    }
+
+    if !departed_ids.is_empty() {
+        let mut db = store.lock().await;
+        db.chat_mut(group_chat_id)
+            .participants
+            .retain(|participant| !departed_ids.contains(&participant.id));
+        if let Err(error) = db.save().await {
+            debug!("could not save pruned participants for {}: {error}", group_chat_id.0);
+        }
+    }
+
+    if has_unseen_group_members(active_ids.len(), member_count, uncertain)
+        && let Ok(admins) = bot.get_chat_administrators(group_chat_id).await
+    {
+        for admin in admins {
+            if !admin.user.is_bot && admin.kind.is_present() && !active_ids.contains(&admin.user.id.0)
+            {
+                if let Err(error) =
+                    remember_participant(store, group_chat_id, &admin.user, None).await
+                {
+                    debug!(
+                        "could not record admin {} in {}: {error}",
+                        admin.user.id.0, group_chat_id.0
+                    );
+                }
+                active_ids.push(admin.user.id.0);
+            }
+        }
+    }
+
+    let has_unseen = has_unseen_group_members(active_ids.len(), member_count, uncertain);
+    (active_ids, has_unseen)
+}
+
+fn has_unseen_group_members(
+    known_human_count: usize,
+    member_count: Option<u32>,
+    uncertain: bool,
+) -> bool {
+    uncertain
+        || match member_count {
+            Some(count) => known_human_count < (count as usize).saturating_sub(1),
+            None => true,
+        }
+}
+
+fn should_fallback_to_group(dm_results: &[bool], has_unseen_members: bool) -> bool {
+    has_unseen_members || dm_results.is_empty() || dm_results.iter().any(|delivered| !delivered)
 }
 
 /// Records a user as a participant in groups that have `Everyone` tasks when queried in a private chat.
@@ -3625,7 +3824,7 @@ async fn sync_group_membership(bot: &Bot, store: &SharedStore, chat_id: ChatId, 
     };
     for group_id in group_ids {
         match bot.get_chat_member(ChatId(group_id), user_id).await {
-            Ok(member) if member.kind.is_present() => {
+            Ok(member) if !member.user.is_bot && member.kind.is_present() => {
                 if let Err(error) =
                     remember_participant(store, ChatId(group_id), &member.user, None).await
                 {
@@ -3706,10 +3905,32 @@ fn task_reminder_message(
     task: &Task,
     reminder: &Reminder,
     display_zone: chrono_tz::Tz,
+    destination: ChatId,
+    group_title: Option<&str>,
 ) -> Result<String> {
     let text = match &task.assignee {
-        Assignee::Everyone => "everyone in this chat",
-        Assignee::User { .. } => "you",
+        Assignee::Everyone => {
+            if destination.0 == task.origin_chat_id {
+                "everyone in this chat".to_string()
+            } else if let Some(title) = group_title {
+                format!("everyone in {}", escape_html(title))
+            } else {
+                "everyone".to_string()
+            }
+        }
+        Assignee::User { name, .. } => {
+            if destination.0 == task.origin_chat_id && task.origin_chat_id < 0 {
+                escape_html(name)
+            } else if task.origin_chat_id < 0 {
+                if let Some(title) = group_title {
+                    format!("you in {}", escape_html(title))
+                } else {
+                    "you".to_string()
+                }
+            } else {
+                "you".to_string()
+            }
+        }
     };
     let title = escape_html(&task_title(task.display_name.as_deref(), &task.description));
     Ok(format!(
@@ -3718,13 +3939,16 @@ fn task_reminder_message(
     ))
 }
 
-async fn task_display_zone(store: &SharedStore, task: &Task) -> Result<chrono_tz::Tz> {
-    match &task.assignee {
-        Assignee::Everyone => Ok(time::parse_zone(&task.time_zone)?),
-        Assignee::User { id, .. } => {
-            let settings = store.lock().await.settings(*id);
-            Ok(time::parse_zone(&settings.time_zone)?)
-        }
+async fn reminder_display_zone(
+    store: &SharedStore,
+    task: &Task,
+    destination: ChatId,
+) -> Result<chrono_tz::Tz> {
+    if destination.0 > 0 {
+        let settings = store.lock().await.settings(destination.0 as u64);
+        Ok(time::parse_zone(&settings.time_zone)?)
+    } else {
+        Ok(time::parse_zone(&task.time_zone)?)
     }
 }
 
@@ -4066,10 +4290,10 @@ fn init_logging(verbose: bool) {
 #[cfg(test)]
 mod tests {
     use super::{
-        retry_delay, sort_completed_first, task_can_be_managed, task_list_entry, task_title,
-        visible_tasks,
+        has_unseen_group_members, retry_delay, should_fallback_to_group, sort_completed_first,
+        task_can_be_managed, task_list_entry, task_reminder_message, task_title, visible_tasks,
     };
-    use crate::data::{Assignee, ChatData, Database, Participant, Task, TaskStatus};
+    use crate::data::{Assignee, ChatData, Database, Participant, Reminder, Task, TaskStatus};
     use teloxide::types::{ChatId, UserId};
 
     fn task(assignee: Assignee) -> Task {
@@ -4228,6 +4452,62 @@ mod tests {
             .map(|task| task.id)
             .collect::<Vec<_>>();
         assert_eq!(sam_ids, vec![3]);
+    }
+
+    #[test]
+    fn group_fallback_triggers_when_any_dm_fails_or_members_are_unseen() {
+        assert!(!should_fallback_to_group(&[true, true], false));
+        assert!(should_fallback_to_group(&[true, false], false));
+        assert!(should_fallback_to_group(&[], false));
+        assert!(should_fallback_to_group(&[true], true));
+        assert!(!has_unseen_group_members(2, Some(3), false));
+        assert!(has_unseen_group_members(2, Some(4), false));
+        assert!(has_unseen_group_members(2, None, false));
+        assert!(has_unseen_group_members(2, Some(3), true));
+    }
+
+    #[test]
+    fn reminder_message_formats_direct_and_group_fallback_recipients() {
+        let reminder = Reminder {
+            due_at: 1_700_000_000,
+            local_spec: "8:00".into(),
+            time_zone: "UTC".into(),
+            next_notification_at: Some(1_700_000_000),
+            sent_count: 0,
+            delivery_failed: false,
+            notifications: Vec::new(),
+        };
+        let zone = chrono_tz::UTC;
+
+        let everyone_task = task(Assignee::Everyone);
+        let group_msg = task_reminder_message(
+            &everyone_task,
+            &reminder,
+            zone,
+            ChatId(-100),
+            Some("Family"),
+        )
+        .unwrap();
+        assert!(group_msg.contains("Reminder for everyone in this chat:"));
+
+        let dm_everyone_msg =
+            task_reminder_message(&everyone_task, &reminder, zone, ChatId(42), Some("Family"))
+                .unwrap();
+        assert!(dm_everyone_msg.contains("Reminder for everyone in Family:"));
+
+        let user_task = task(Assignee::User {
+            id: 42,
+            name: "Alex".into(),
+        });
+        let dm_user_msg =
+            task_reminder_message(&user_task, &reminder, zone, ChatId(42), Some("Family"))
+                .unwrap();
+        assert!(dm_user_msg.contains("Reminder for you in Family:"));
+
+        let group_fallback_user_msg =
+            task_reminder_message(&user_task, &reminder, zone, ChatId(-100), Some("Family"))
+                .unwrap();
+        assert!(group_fallback_user_msg.contains("Reminder for Alex:"));
     }
 
     #[test]
