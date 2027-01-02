@@ -376,9 +376,13 @@ async fn command_handler(
 
     match command {
         Command::New => start_new(&bot, &sessions, chat_id, user.id).await?,
-        Command::Tasks => show_task_list(&bot, &store, &sessions, chat_id, user.id, None).await?,
+        Command::Tasks => {
+            sync_group_membership(&bot, &store, chat_id, user.id).await;
+            show_task_list(&bot, &store, &sessions, chat_id, user.id, None).await?;
+        }
         Command::Revive => {
-            show_revive_list(&bot, &store, &sessions, chat_id, user.id, None).await?
+            sync_group_membership(&bot, &store, chat_id, user.id).await;
+            show_revive_list(&bot, &store, &sessions, chat_id, user.id, None).await?;
         }
         Command::Cleanup => {
             let removed = cleanup_completed_tasks(&store, CleanupMode::Manual).await?;
@@ -386,7 +390,10 @@ async fn command_handler(
                 .await?;
         }
         Command::Template => start_template_menu(&bot, &store, &sessions, chat_id, user.id).await?,
-        Command::Reschedule => start_reschedule(&bot, &store, &sessions, chat_id, user.id).await?,
+        Command::Reschedule => {
+            sync_group_membership(&bot, &store, chat_id, user.id).await;
+            start_reschedule(&bot, &store, &sessions, chat_id, user.id).await?;
+        }
         Command::Reoccur => start_recurring_menu(&bot, &store, &sessions, chat_id, user.id).await?,
         Command::Manage => {
             if chat_id.0 > 0 {
@@ -858,6 +865,7 @@ async fn callback_handler(
     let message_id = message.id();
     let data = query.data.as_deref().unwrap_or_default();
     let key = session_key(chat_id, query.from.id);
+    remember_participant(&store, chat_id, &query.from, message.chat().title()).await?;
 
     if let Some((action, origin, task_id)) = parse_task_action(data) {
         match action {
@@ -901,17 +909,15 @@ async fn callback_handler(
                 }
             }
             "snooze" => {
-                let task = get_task(&store, origin, task_id).await;
+                let (task, can_manage) =
+                    get_task_with_permission(&store, origin, task_id, chat_id, query.from.id).await;
                 let Some(task) = task else {
                     bot.answer_callback_query(query.id)
                         .text("This task is no longer available")
                         .await?;
                     return Ok(());
                 };
-                if task.status != TaskStatus::Open
-                    || !task_can_be_managed(&task, chat_id, query.from.id)
-                    || task.reminder.is_none()
-                {
+                if task.status != TaskStatus::Open || !can_manage || task.reminder.is_none() {
                     bot.answer_callback_query(query.id)
                         .text("This reminder is not available to you")
                         .await?;
@@ -2268,11 +2274,7 @@ async fn show_task_list(
     let mut active_details = Vec::new();
     for task in tasks {
         let short_name = task.display_name.as_deref().filter(|name| !name.is_empty());
-        let assignee = if chat_id.0 < 0 {
-            format!(" — {}", assignee_label(&task.assignee))
-        } else {
-            String::new()
-        };
+        let assignee = task_list_assignee(chat_id, &task.assignee);
         let reminder = if task.status == TaskStatus::Open {
             if let Some(reminder) = &task.reminder {
                 Some(format!(
@@ -2399,11 +2401,7 @@ async fn show_revive_list(
     let mut rows = Vec::new();
     let mut details = Vec::new();
     for task in tasks {
-        let assignee = if chat_id.0 < 0 {
-            format!(" — {}", assignee_label(&task.assignee))
-        } else {
-            String::new()
-        };
+        let assignee = task_list_assignee(chat_id, &task.assignee);
         let origin = if chat_id.0 > 0 && task.origin_chat_id < 0 {
             format!(
                 " [{}]",
@@ -2465,7 +2463,7 @@ async fn start_reschedule(
             .filter(|task| {
                 task.status == TaskStatus::Open
                     && task.reminder.is_some()
-                    && task_can_be_managed(task, chat_id, user_id)
+                    && task_can_be_managed(&db.data, task, chat_id, user_id)
             })
             .collect::<Vec<_>>()
     };
@@ -2587,13 +2585,14 @@ async fn reschedule_task(
     spec: &str,
     return_to_tasks: bool,
 ) -> Result<()> {
-    let task = get_task(store, origin_chat_id, task_id).await;
+    let (task, can_manage) =
+        get_task_with_permission(store, origin_chat_id, task_id, ChatId(key.0), user_id).await;
     let Some(task) = task else {
         bot.send_message(ChatId(key.0), "This task is no longer available.")
             .await?;
         return Ok(());
     };
-    if task.status != TaskStatus::Open || !task_can_be_managed(&task, ChatId(key.0), user_id) {
+    if task.status != TaskStatus::Open || !can_manage {
         bot.send_message(ChatId(key.0), "You cannot reschedule this task.")
             .await?;
         return Ok(());
@@ -2660,7 +2659,7 @@ async fn handle_ok_reply(
             .filter(|task| {
                 task.status == TaskStatus::Open
                     && task.reminder.is_some()
-                    && task_can_be_managed(task, message.chat.id, user_id)
+                    && task_can_be_managed(&db.data, task, message.chat.id, user_id)
             })
             .filter_map(|task| {
                 let reminder = task.reminder.as_ref()?;
@@ -2736,6 +2735,22 @@ fn parse_origin_task(data: &str, prefix: &str) -> Option<(i64, u64)> {
     Some((origin.parse().ok()?, task_id.parse().ok()?))
 }
 
+fn user_can_access_everyone_task(data: &Database, task: &Task, user_id: UserId) -> bool {
+    task.creator_id == user_id.0
+        || data
+            .chats
+            .get(&task.origin_chat_id.to_string())
+            .is_some_and(|chat| chat.participants.iter().any(|p| p.id == user_id.0))
+}
+
+fn task_list_assignee(chat_id: ChatId, assignee: &Assignee) -> String {
+    if chat_id.0 < 0 || matches!(assignee, Assignee::Everyone) {
+        format!(" — {}", assignee_label(assignee))
+    } else {
+        String::new()
+    }
+}
+
 fn visible_tasks(data: &Database, chat_id: ChatId, user_id: UserId) -> Vec<Task> {
     let mut tasks = data
         .chats
@@ -2747,6 +2762,10 @@ fn visible_tasks(data: &Database, chat_id: ChatId, user_id: UserId) -> Vec<Task>
             } else {
                 (task.origin_chat_id == chat_id.0 && task.creator_id == user_id.0)
                     || matches!(&task.assignee, Assignee::User { id, .. } if *id == user_id.0)
+                    || (chat_id.0 == user_id.0 as i64
+                        && task.origin_chat_id < 0
+                        && matches!(&task.assignee, Assignee::Everyone)
+                        && user_can_access_everyone_task(data, task, user_id))
             }
         })
         .cloned()
@@ -2781,13 +2800,43 @@ async fn get_task(store: &SharedStore, origin_chat_id: i64, task_id: u64) -> Opt
         .find(|task| task.id == task_id)
 }
 
+async fn get_task_with_permission(
+    store: &SharedStore,
+    origin_chat_id: i64,
+    task_id: u64,
+    current_chat_id: ChatId,
+    user_id: UserId,
+) -> (Option<Task>, bool) {
+    let db = store.lock().await;
+    let task = db
+        .chat(ChatId(origin_chat_id))
+        .tasks
+        .into_iter()
+        .find(|task| task.id == task_id);
+    let can_manage = task
+        .as_ref()
+        .is_some_and(|task| task_can_be_managed(&db.data, task, current_chat_id, user_id));
+    (task, can_manage)
+}
+
 fn find_task_mut(chat: &mut ChatData, task_id: u64) -> Option<&mut Task> {
     chat.tasks.iter_mut().find(|task| task.id == task_id)
 }
 
-fn task_can_be_managed(task: &Task, current_chat_id: ChatId, user_id: UserId) -> bool {
+fn task_can_be_managed(
+    data: &Database,
+    task: &Task,
+    current_chat_id: ChatId,
+    user_id: UserId,
+) -> bool {
     match &task.assignee {
-        Assignee::Everyone => task.origin_chat_id == current_chat_id.0,
+        Assignee::Everyone => {
+            task.origin_chat_id == current_chat_id.0
+                || (current_chat_id.0 > 0
+                    && current_chat_id.0 == user_id.0 as i64
+                    && task.origin_chat_id < 0
+                    && user_can_access_everyone_task(data, task, user_id))
+        }
         Assignee::User { id, .. } => {
             *id == user_id.0
                 && (task.origin_chat_id == current_chat_id.0 || *id as i64 == current_chat_id.0)
@@ -2805,12 +2854,23 @@ async fn set_task_status(
 ) -> Result<bool> {
     let now = unix_now();
     let mut db = store.lock().await;
+    let can_manage = {
+        let Some(task) = db
+            .chat(ChatId(origin_chat_id))
+            .tasks
+            .into_iter()
+            .find(|task| task.id == task_id)
+        else {
+            return Ok(false);
+        };
+        task_can_be_managed(&db.data, &task, current_chat_id, user_id)
+    };
+    if !can_manage {
+        return Ok(false);
+    }
     let Some(task) = find_task_mut(db.chat_mut(ChatId(origin_chat_id)), task_id) else {
         return Ok(false);
     };
-    if !task_can_be_managed(task, current_chat_id, user_id) {
-        return Ok(false);
-    }
     if task.status == status {
         return Ok(false);
     }
@@ -3138,7 +3198,7 @@ async fn show_task_list_for_reschedule(
             .filter(|task| {
                 task.status == TaskStatus::Open
                     && task.reminder.is_some()
-                    && task_can_be_managed(task, ChatId(key.0), session.owner)
+                    && task_can_be_managed(&db.data, task, ChatId(key.0), session.owner)
             })
             .collect::<Vec<_>>()
     };
@@ -3537,6 +3597,47 @@ async fn deliver_due_reminders(bot: &Bot, store: &SharedStore) -> Result<()> {
         db.save().await?;
     }
     Ok(())
+}
+
+/// Records a user as a participant in groups that have `Everyone` tasks when queried in a private chat.
+async fn sync_group_membership(bot: &Bot, store: &SharedStore, chat_id: ChatId, user_id: UserId) {
+    if chat_id.0 <= 0 {
+        return;
+    }
+    let group_ids = {
+        let db = store.lock().await;
+        db.data
+            .chats
+            .iter()
+            .filter_map(|(id, chat)| {
+                let group_id = id.parse::<i64>().ok().filter(|id| *id < 0)?;
+                let has_everyone_task = chat
+                    .tasks
+                    .iter()
+                    .any(|task| matches!(task.assignee, Assignee::Everyone));
+                let known_participant = chat
+                    .participants
+                    .iter()
+                    .any(|participant| participant.id == user_id.0);
+                (has_everyone_task && !known_participant).then_some(group_id)
+            })
+            .collect::<Vec<_>>()
+    };
+    for group_id in group_ids {
+        match bot.get_chat_member(ChatId(group_id), user_id).await {
+            Ok(member) if member.kind.is_present() => {
+                if let Err(error) =
+                    remember_participant(store, ChatId(group_id), &member.user, None).await
+                {
+                    debug!("could not record participant {user_id} in group {group_id}: {error}");
+                }
+            }
+            Ok(_) => {}
+            Err(error) => {
+                debug!("could not check group {group_id} membership for {user_id}: {error}");
+            }
+        }
+    }
 }
 
 async fn remember_participant(
@@ -3966,8 +4067,9 @@ fn init_logging(verbose: bool) {
 mod tests {
     use super::{
         retry_delay, sort_completed_first, task_can_be_managed, task_list_entry, task_title,
+        visible_tasks,
     };
-    use crate::data::{Assignee, Task, TaskStatus};
+    use crate::data::{Assignee, ChatData, Database, Participant, Task, TaskStatus};
     use teloxide::types::{ChatId, UserId};
 
     fn task(assignee: Assignee) -> Task {
@@ -4001,15 +4103,131 @@ mod tests {
 
     #[test]
     fn task_permissions_follow_assignee_and_origin() {
+        let mut data = Database::default();
+        data.chats.insert(
+            "-100".into(),
+            ChatData {
+                participants: vec![Participant {
+                    id: 42,
+                    name: "Alex".into(),
+                    username: None,
+                }],
+                ..Default::default()
+            },
+        );
         let assigned = task(Assignee::User {
             id: 42,
             name: "Alex".into(),
         });
-        assert!(task_can_be_managed(&assigned, ChatId(42), UserId(42)));
-        assert!(!task_can_be_managed(&assigned, ChatId(-100), UserId(7)));
+        assert!(task_can_be_managed(&data, &assigned, ChatId(42), UserId(42)));
+        assert!(!task_can_be_managed(
+            &data,
+            &assigned,
+            ChatId(-100),
+            UserId(7)
+        ));
         let everyone = task(Assignee::Everyone);
-        assert!(task_can_be_managed(&everyone, ChatId(-100), UserId(42)));
-        assert!(!task_can_be_managed(&everyone, ChatId(-200), UserId(42)));
+        assert!(task_can_be_managed(
+            &data,
+            &everyone,
+            ChatId(-100),
+            UserId(42)
+        ));
+        assert!(!task_can_be_managed(
+            &data,
+            &everyone,
+            ChatId(-200),
+            UserId(42)
+        ));
+        assert!(task_can_be_managed(
+            &data,
+            &everyone,
+            ChatId(42),
+            UserId(42)
+        ));
+        assert!(!task_can_be_managed(
+            &data,
+            &everyone,
+            ChatId(99),
+            UserId(99)
+        ));
+    }
+
+    #[test]
+    fn visible_tasks_in_personal_chat_include_group_everyone_tasks_for_members() {
+        let mut data = Database::default();
+        let mut family_everyone = task(Assignee::Everyone);
+        family_everyone.id = 1;
+        family_everyone.origin_chat_id = -100;
+
+        let mut family_assigned_to_alex = task(Assignee::User {
+            id: 42,
+            name: "Alex".into(),
+        });
+        family_assigned_to_alex.id = 2;
+        family_assigned_to_alex.origin_chat_id = -100;
+
+        let mut family_assigned_to_other = task(Assignee::User {
+            id: 99,
+            name: "Sam".into(),
+        });
+        family_assigned_to_other.id = 3;
+        family_assigned_to_other.origin_chat_id = -100;
+
+        data.chats.insert(
+            "-100".into(),
+            ChatData {
+                participants: vec![Participant {
+                    id: 42,
+                    name: "Alex".into(),
+                    username: None,
+                }],
+                tasks: vec![
+                    family_everyone,
+                    family_assigned_to_alex,
+                    family_assigned_to_other,
+                ],
+                ..Default::default()
+            },
+        );
+
+        let mut other_group_everyone = task(Assignee::Everyone);
+        other_group_everyone.id = 4;
+        other_group_everyone.origin_chat_id = -200;
+        data.chats.insert(
+            "-200".into(),
+            ChatData {
+                tasks: vec![other_group_everyone],
+                ..Default::default()
+            },
+        );
+
+        let mut personal = task(Assignee::User {
+            id: 42,
+            name: "you".into(),
+        });
+        personal.id = 5;
+        personal.origin_chat_id = 42;
+        personal.creator_id = 42;
+        data.chats.insert(
+            "42".into(),
+            ChatData {
+                tasks: vec![personal],
+                ..Default::default()
+            },
+        );
+
+        let visible_ids = visible_tasks(&data, ChatId(42), UserId(42))
+            .into_iter()
+            .map(|task| task.id)
+            .collect::<Vec<_>>();
+        assert_eq!(visible_ids, vec![1, 2, 5]);
+
+        let sam_ids = visible_tasks(&data, ChatId(99), UserId(99))
+            .into_iter()
+            .map(|task| task.id)
+            .collect::<Vec<_>>();
+        assert_eq!(sam_ids, vec![3]);
     }
 
     #[test]
