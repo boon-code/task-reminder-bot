@@ -404,14 +404,7 @@ async fn command_handler(
             }
         }
         Command::Help | Command::Start => {
-            bot.send_message(
-                chat_id,
-                format!(
-                    "Create tasks, set reminders, and manage templates.\n\n{}",
-                    Command::descriptions()
-                ),
-            )
-            .await?;
+            bot.send_message(chat_id, help_text()).await?;
         }
     }
     Ok(())
@@ -2893,6 +2886,14 @@ async fn set_task_status(
     Ok(true)
 }
 
+fn help_text() -> String {
+    let header = format!("Task Reminder Bot {LONG_VERSION}");
+    format!(
+        "Create tasks, set reminders, and manage templates.\n\n{}",
+        Command::descriptions().global_description(&header)
+    )
+}
+
 fn task_title(display_name: Option<&str>, description: &str) -> String {
     match display_name.filter(|name| !name.is_empty()) {
         Some(name) => format!("{name}: {description}"),
@@ -4348,8 +4349,9 @@ fn init_logging(verbose: bool) {
 #[cfg(test)]
 mod tests {
     use super::{
-        has_unseen_group_members, retry_delay, should_fallback_to_group, sort_completed_first,
-        task_can_be_managed, task_list_entry, task_reminder_message, task_title, visible_tasks,
+        LONG_VERSION, has_unseen_group_members, help_text, retry_delay, should_fallback_to_group,
+        sort_completed_first, task_can_be_managed, task_list_entry, task_reminder_message,
+        task_title, visible_tasks,
     };
     use crate::data::{Assignee, ChatData, Database, Participant, Reminder, Task, TaskStatus};
     use teloxide::types::{ChatId, UserId};
@@ -4586,6 +4588,13 @@ mod tests {
             task_reminder_message(&user_task, &reminder, zone, ChatId(-100), Some("Family"))
                 .unwrap();
         assert!(group_fallback_user_msg.contains("Reminder for Alex:"));
+    }
+
+    #[test]
+    fn help_text_includes_bot_version() {
+        let text = help_text();
+        assert!(text.contains(&format!("Task Reminder Bot {LONG_VERSION}")));
+        assert!(text.contains("/help"));
     }
 
     #[test]
