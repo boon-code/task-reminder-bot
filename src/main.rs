@@ -370,7 +370,7 @@ async fn command_handler(
     let Some(user) = msg.from.as_ref() else {
         return Ok(());
     };
-    remember_participant(&store, chat_id, user, msg.chat.title()).await?;
+    record_chat_participant(&bot, &store, chat_id, user, msg.chat.title()).await?;
     let key = session_key(chat_id, user.id);
     close_session(&bot, &sessions, key).await;
 
@@ -430,7 +430,7 @@ async fn text_handler(
         return Ok(());
     };
     let chat_id = msg.chat.id;
-    remember_participant(&store, chat_id, user, msg.chat.title()).await?;
+    record_chat_participant(&bot, &store, chat_id, user, msg.chat.title()).await?;
     if is_ok_reply(text) && handle_ok_reply(&bot, &store, &msg, user.id).await? {
         return Ok(());
     }
@@ -865,9 +865,13 @@ async fn callback_handler(
     let message_id = message.id();
     let data = query.data.as_deref().unwrap_or_default();
     let key = session_key(chat_id, query.from.id);
-    remember_participant(&store, chat_id, &query.from, message.chat().title()).await?;
+    record_chat_participant(&bot, &store, chat_id, &query.from, message.chat().title()).await?;
 
     if let Some((action, origin, task_id)) = parse_task_action(data) {
+        if origin < 0 && origin != chat_id.0 {
+            verify_and_record_group_member(&bot, &store, ChatId(origin), &query.from, None)
+                .await?;
+        }
         match action {
             "done" | "reopen" => {
                 let status = if action == "done" {
@@ -2728,12 +2732,10 @@ fn parse_origin_task(data: &str, prefix: &str) -> Option<(i64, u64)> {
     Some((origin.parse().ok()?, task_id.parse().ok()?))
 }
 
-fn user_can_access_everyone_task(data: &Database, task: &Task, user_id: UserId) -> bool {
-    task.creator_id == user_id.0
-        || data
-            .chats
-            .get(&task.origin_chat_id.to_string())
-            .is_some_and(|chat| chat.participants.iter().any(|p| p.id == user_id.0))
+fn user_in_chat(data: &Database, origin_chat_id: i64, user_id: UserId) -> bool {
+    data.chats
+        .get(&origin_chat_id.to_string())
+        .is_some_and(|chat| chat.participants.iter().any(|p| p.id == user_id.0))
 }
 
 fn task_list_assignee(chat_id: ChatId, assignee: &Assignee) -> String {
@@ -2758,7 +2760,7 @@ fn visible_tasks(data: &Database, chat_id: ChatId, user_id: UserId) -> Vec<Task>
                     || (chat_id.0 == user_id.0 as i64
                         && task.origin_chat_id < 0
                         && matches!(&task.assignee, Assignee::Everyone)
-                        && user_can_access_everyone_task(data, task, user_id))
+                        && user_in_chat(data, task.origin_chat_id, user_id))
             }
         })
         .cloned()
@@ -2822,13 +2824,15 @@ fn task_can_be_managed(
     current_chat_id: ChatId,
     user_id: UserId,
 ) -> bool {
+    if task.origin_chat_id < 0 && current_chat_id.0 == task.origin_chat_id {
+        return user_in_chat(data, task.origin_chat_id, user_id);
+    }
     match &task.assignee {
         Assignee::Everyone => {
-            task.origin_chat_id == current_chat_id.0
-                || (current_chat_id.0 > 0
-                    && current_chat_id.0 == user_id.0 as i64
-                    && task.origin_chat_id < 0
-                    && user_can_access_everyone_task(data, task, user_id))
+            current_chat_id.0 > 0
+                && current_chat_id.0 == user_id.0 as i64
+                && task.origin_chat_id < 0
+                && user_in_chat(data, task.origin_chat_id, user_id)
         }
         Assignee::User { id, .. } => {
             *id == user_id.0
@@ -3839,6 +3843,60 @@ async fn sync_group_membership(bot: &Bot, store: &SharedStore, chat_id: ChatId, 
     }
 }
 
+/// Verifies group membership for group chats before updating `participants`.
+async fn record_chat_participant(
+    bot: &Bot,
+    store: &SharedStore,
+    chat_id: ChatId,
+    user: &teloxide::types::User,
+    chat_title: Option<&str>,
+) -> Result<()> {
+    if chat_id.0 < 0 {
+        verify_and_record_group_member(bot, store, chat_id, user, chat_title).await?;
+        Ok(())
+    } else {
+        remember_participant(store, chat_id, user, chat_title).await
+    }
+}
+
+/// Checks whether a user is still present in a group and updates or prunes their participant entry.
+async fn verify_and_record_group_member(
+    bot: &Bot,
+    store: &SharedStore,
+    group_chat_id: ChatId,
+    user: &teloxide::types::User,
+    chat_title: Option<&str>,
+) -> Result<bool> {
+    if group_chat_id.0 >= 0 {
+        return Ok(true);
+    }
+    match bot.get_chat_member(group_chat_id, user.id).await {
+        Ok(member) if !member.user.is_bot && member.kind.is_present() => {
+            remember_participant(store, group_chat_id, &member.user, chat_title).await?;
+            Ok(true)
+        }
+        Ok(_) => {
+            let mut db = store.lock().await;
+            db.chat_mut(group_chat_id)
+                .participants
+                .retain(|participant| participant.id != user.id.0);
+            db.save().await?;
+            Ok(false)
+        }
+        Err(error) => {
+            debug!(
+                "could not verify membership of {} in group {}: {error}",
+                user.id, group_chat_id.0
+            );
+            Ok(user_in_chat(
+                &store.lock().await.data,
+                group_chat_id.0,
+                user.id,
+            ))
+        }
+    }
+}
+
 async fn remember_participant(
     store: &SharedStore,
     chat_id: ChatId,
@@ -4331,11 +4389,18 @@ mod tests {
         data.chats.insert(
             "-100".into(),
             ChatData {
-                participants: vec![Participant {
-                    id: 42,
-                    name: "Alex".into(),
-                    username: None,
-                }],
+                participants: vec![
+                    Participant {
+                        id: 42,
+                        name: "Alex".into(),
+                        username: None,
+                    },
+                    Participant {
+                        id: 7,
+                        name: "Sam".into(),
+                        username: None,
+                    },
+                ],
                 ..Default::default()
             },
         );
@@ -4344,11 +4409,18 @@ mod tests {
             name: "Alex".into(),
         });
         assert!(task_can_be_managed(&data, &assigned, ChatId(42), UserId(42)));
-        assert!(!task_can_be_managed(
+        assert!(!task_can_be_managed(&data, &assigned, ChatId(7), UserId(7)));
+        assert!(task_can_be_managed(
             &data,
             &assigned,
             ChatId(-100),
             UserId(7)
+        ));
+        assert!(!task_can_be_managed(
+            &data,
+            &assigned,
+            ChatId(-100),
+            UserId(99)
         ));
         let everyone = task(Assignee::Everyone);
         assert!(task_can_be_managed(
@@ -4356,6 +4428,12 @@ mod tests {
             &everyone,
             ChatId(-100),
             UserId(42)
+        ));
+        assert!(!task_can_be_managed(
+            &data,
+            &everyone,
+            ChatId(-100),
+            UserId(99)
         ));
         assert!(!task_can_be_managed(
             &data,
